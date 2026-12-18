@@ -1744,38 +1744,63 @@ def render_pay_excel_box(col_w, label_short, file_name, builder_fn, cache_key, s
 
 
 # ==================================================================
-# ADMIN-ONLY UPLOAD GATE (VIEWERS CANNOT UPLOAD — FAST VIEWER MODE)
+# ROLE-BASED LOGIN GATE (admin / 5272 -> FULL + UPLOAD | user / 9211 -> VIEWER)
 # ==================================================================
-def _get_admin_pin():
-    try:
-        return str(st.secrets.get("ADMIN_PIN", "trackon2026")).strip()
-    except Exception:
-        return "trackon2026"
+AUTH_USERS = {
+    "admin": {"pin": "5272", "role": "admin", "label": "Admin"},
+    "user": {"pin": "9211", "role": "user", "label": "User"},
+}
+
+
+def render_login_gate():
+    """Crisp executive login gate. Returns (username, role) once authenticated."""
+    if st.session_state.get("_auth_role") in ("admin", "user"):
+        return st.session_state["_auth_user"], st.session_state["_auth_role"]
+
+    _, mid, _ = st.columns([1.4, 1.6, 1.4])
+    with mid:
+        st.markdown(
+            "<div style='text-align:center; padding:18px 10px 8px 10px;'>"
+            "<h2 style='margin:0; color:#1B365D;'>🚚 Trackon Operations Hub</h2>"
+            "<p style='margin:6px 0 0 0; color:#475569; font-size:0.92rem;'>Sign in to access Network Utilization & Payment Status</p>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        with st.form("trackon_login_form", clear_on_submit=False):
+            u_in = st.text_input("Username", placeholder="Enter username")
+            p_in = st.text_input("Password", type="password", placeholder="Enter password")
+            submitted = st.form_submit_button("🔐 Sign In", type="primary", width="stretch")
+            if submitted:
+                u_clean = u_in.strip().lower()
+                p_clean = p_in.strip()
+                rec = AUTH_USERS.get(u_clean)
+                if rec and p_clean == rec["pin"]:
+                    st.session_state["_auth_user"] = rec["label"]
+                    st.session_state["_auth_role"] = rec["role"]
+                    st.rerun()
+                else:
+                    st.error("Invalid username or password.")
+    st.stop()
 
 
 def render_admin_sidebar_gate():
-    """Keep viewers in clean read-only mode; only admin with PIN sees upload controls."""
-    if "_is_admin" not in st.session_state:
-        st.session_state["_is_admin"] = False
+    """Return True only for Admin role; User role stays in fast read-only viewer mode."""
+    is_admin = st.session_state.get("_auth_role") == "admin"
     with st.sidebar:
-        if st.session_state["_is_admin"]:
-            st.success("🔓 Admin Mode Active")
-            if st.button("🔒 Lock Admin Mode", key="admin_lock_btn", width="stretch"):
-                st.session_state["_is_admin"] = False
-                st.rerun()
-            st.markdown("---")
+        if is_admin:
+            st.success("🔓 Logged in as **Admin** (Upload Enabled)")
         else:
-            st.caption("👁️ **Viewer Mode** — All filters, drill-downs & Excel downloads are enabled.")
-            with st.expander("🔐 Admin Upload Access", expanded=False):
-                pin_in = st.text_input("Admin PIN", type="password", placeholder="Enter PIN", key="admin_pin_in")
-                if st.button("Unlock Upload", key="admin_unlock_btn", width="stretch"):
-                    if pin_in.strip() == _get_admin_pin():
-                        st.session_state["_is_admin"] = True
-                        st.rerun()
-                    else:
-                        st.error("Invalid PIN")
-    return bool(st.session_state["_is_admin"])
+            st.info("👁️ Logged in as **User** (All filters, drill-downs & Excel downloads enabled)")
+        if st.button("🚪 Logout", key="sb_logout_btn", width="stretch"):
+            st.session_state.pop("_auth_user", None)
+            st.session_state.pop("_auth_role", None)
+            st.rerun()
+        if is_admin:
+            st.markdown("---")
+    return is_admin
 
+
+_auth_user, _auth_role = render_login_gate()
 
 # ==================================================================
 # MODULE ROUTER (1-CLICK SWITCH: NETWORK UTILIZATION <-> PAYMENT STATUS)
@@ -1783,8 +1808,13 @@ def render_admin_sidebar_gate():
 if "active_module" not in st.session_state:
     st.session_state["active_module"] = "NU"
 
-nav_c1, nav_c2, nav_c3 = st.columns([2.4, 1.8, 1.8])
-nav_c1.markdown("<h3 style='margin:4px 0 0 0; color:#1B365D;'>Trackon Operations Command Hub</h3>", unsafe_allow_html=True)
+nav_c1, nav_c2, nav_c3, nav_c4 = st.columns([2.2, 1.65, 1.65, 0.85])
+_role_tag = "🔓 Admin" if _auth_role == "admin" else "👁️ User"
+nav_c1.markdown(
+    f"<h3 style='margin:4px 0 0 0; color:#1B365D;'>Trackon Operations Hub "
+    f"<span style='font-size:0.78rem; color:#475569; font-weight:600;'>({_role_tag})</span></h3>",
+    unsafe_allow_html=True,
+)
 if nav_c2.button(
     "🚚 Network Utilization & CPK",
     type="primary" if st.session_state["active_module"] == "NU" else "secondary",
@@ -1800,6 +1830,10 @@ if nav_c3.button(
     key="nav_btn_pay",
 ):
     st.session_state["active_module"] = "PAY"
+    st.rerun()
+if nav_c4.button("🚪 Logout", key="top_logout_btn", width="stretch"):
+    st.session_state.pop("_auth_user", None)
+    st.session_state.pop("_auth_role", None)
     st.rerun()
 st.markdown("<hr style='margin:6px 0 12px 0; border-color:#CBD5E1;'>", unsafe_allow_html=True)
 active_module = st.session_state["active_module"]
