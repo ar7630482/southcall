@@ -253,21 +253,32 @@ def _write_styled_sheet_2013(writer, df_in, sheet_name, title_txt):
     for ci, col_name in enumerate(df.columns):
         ws.write(1, ci, str(col_name), f_hdr)
 
+    col_kinds = []
+    for col_name in df.columns:
+        c_low = str(col_name).lower()
+        if "util" in c_low and "status" not in c_low:
+            col_kinds.append("pct")
+        elif "cpk" in c_low:
+            col_kinds.append("cpk")
+        elif any(k in c_low for k in ("cost", "rate", "saving", "gap")):
+            col_kinds.append("inr")
+        else:
+            col_kinds.append("int")
+
     start_r = 2
-    for ri, (_, row) in enumerate(df.iterrows(), start=start_r):
+    for ri, row_t in enumerate(df.itertuples(index=False, name=None), start=start_r):
         ws.set_row(ri, 20)
-        for ci, col_name in enumerate(df.columns):
-            val = row[col_name]
-            c_low = str(col_name).lower()
-            if pd.isna(val):
+        for ci, val in enumerate(row_t):
+            if val is None or (isinstance(val, float) and np.isnan(val)):
                 ws.write(ri, ci, "", f_txt)
             elif isinstance(val, (int, float, np.integer, np.floating)) and not isinstance(val, bool):
                 fv = float(val)
-                if "util" in c_low and "status" not in c_low:
+                kd = col_kinds[ci]
+                if kd == "pct":
                     ws.write_number(ri, ci, fv / 100.0, f_pct)
-                elif "cpk" in c_low:
+                elif kd == "cpk":
                     ws.write_number(ri, ci, fv, f_cpk)
-                elif any(k in c_low for k in ("cost", "rate", "saving", "gap")):
+                elif kd == "inr":
                     ws.write_number(ri, ci, fv, f_inr)
                 else:
                     ws.write_number(ri, ci, fv, f_int)
@@ -355,6 +366,126 @@ def make_single_module_excel(sheets_dict):
         for sh_name, (df_obj, title_txt) in sheets_dict.items():
             _write_styled_sheet_2013(writer, df_obj, sh_name, title_txt)
     return buf.getvalue()
+
+def format_raw_daily_logical(df_d, veh_set=None):
+    """Return Daily Raw Data in clean logical order: key identity & KPIs upfront, weight splits & metadata at the back."""
+    if df_d is None or df_d.empty:
+        return pd.DataFrame()
+    d = df_d.copy()
+    if veh_set is not None:
+        d = d[d["VehicleNo"].isin(veh_set)]
+    if d.empty:
+        return pd.DataFrame()
+    if "Missing_Contract" in d.columns:
+        d = d[~d["Missing_Contract"]].copy()
+    if d.empty:
+        return pd.DataFrame()
+
+    # Important columns FIRST -> secondary columns at the BACK
+    col_spec = [
+        ("VehicleNo", "Vehicle No"),
+        ("VendorRO", "RO"),
+        ("VendorBranch", "Branch"),
+        ("Date", "Date"),
+        ("Day_Util_Pct", "Util %"),
+        ("Day_CPK", "CPK (₹/kg)"),
+        ("Calc_Cost", "Day Cost (₹)"),
+        ("TotalWt", "Total Wt (kg)"),
+        ("VehicleCapacity", "Cap (kg)"),
+        ("ContractCost", "Contract Rate (₹)"),
+        ("VendorName", "Vendor"),
+        ("VehicleModel", "Vehicle Model"),
+        ("Primary_Type", "Primary Type"),
+        ("LH_Group", "LH Group"),
+        ("ContractType", "Contract Type"),
+        ("Period", "Period"),
+        ("MCDWt", "MCD Wt (kg)"),
+        ("OFDWt", "OFD Wt (kg)"),
+        ("PickupWt", "PickUp Wt (kg)"),
+        ("ColoaderWt", "Co-Load Wt (kg)"),
+    ]
+    keep = [c for c, _ in col_spec if c in d.columns]
+    out = d[keep].rename(columns=dict(col_spec)).copy()
+    for ic in ["Day Cost (₹)", "Total Wt (kg)", "Cap (kg)", "Contract Rate (₹)", "MCD Wt (kg)", "OFD Wt (kg)", "PickUp Wt (kg)", "Co-Load Wt (kg)"]:
+        if ic in out.columns:
+            out[ic] = pd.to_numeric(out[ic], errors="coerce").fillna(0).round(0).astype(int)
+    if "Util %" in out.columns:
+        out["Util %"] = pd.to_numeric(out["Util %"], errors="coerce").fillna(0.0).round(1)
+    if "CPK (₹/kg)" in out.columns:
+        out["CPK (₹/kg)"] = pd.to_numeric(out["CPK (₹/kg)"], errors="coerce").fillna(0.0).round(2)
+    sort_cols = [c for c in ["Util %", "RO", "Vehicle No", "Date"] if c in out.columns]
+    if sort_cols:
+        out = out.sort_values(sort_cols, ascending=[True] * len(sort_cols))
+    return out.reset_index(drop=True)
+
+
+def format_raw_mcd_logical(df_m, veh_set=None, tripwise_only=False):
+    """Return MCD Trip Raw Data in clean logical order: Route/Vehicle/Util/CPK/Cost/Wt upfront, metadata at the back."""
+    if df_m is None or df_m.empty:
+        return pd.DataFrame()
+    m = df_m.copy()
+    if tripwise_only:
+        m = m[(m["Final_Type"].isin(["National LH", "Zonal LH"]) | (m["ContractType"].str.upper() == "FIXED PER TRIP")) & (m["Cost"] > 0) & (m["Cap"] > 0)]
+    if veh_set is not None:
+        m = m[m["VehicleNo"].isin(veh_set)]
+    if m.empty:
+        return pd.DataFrame()
+
+    col_spec = [
+        ("Route_Pair", "Route Pair"),
+        ("Direction", "Direction"),
+        ("VehicleNo", "Vehicle No"),
+        ("Date", "Date"),
+        ("Trip_Util_Pct", "Util %"),
+        ("Trip_CPK", "CPK (₹/kg)"),
+        ("Cost", "Trip Cost (₹)"),
+        ("Wt", "Carried Wt (kg)"),
+        ("Cap", "Cap (kg)"),
+        ("VendorName", "Vendor"),
+        ("Final_Type", "Segment"),
+        ("Final_Route", "Full Route"),
+        ("Origin_RO", "Origin RO"),
+        ("Dest_RO", "Dest RO"),
+        ("ContractType", "Contract Type"),
+        ("Period", "Period"),
+        ("RefNumber", "MCD Ref No"),
+    ]
+    keep = [c for c, _ in col_spec if c in m.columns]
+    out = m[keep].rename(columns=dict(col_spec)).copy()
+    for ic in ["Trip Cost (₹)", "Carried Wt (kg)", "Cap (kg)"]:
+        if ic in out.columns:
+            out[ic] = pd.to_numeric(out[ic], errors="coerce").fillna(0).round(0).astype(int)
+    if "Util %" in out.columns:
+        out["Util %"] = pd.to_numeric(out["Util %"], errors="coerce").fillna(0.0).round(1)
+    if "CPK (₹/kg)" in out.columns:
+        out["CPK (₹/kg)"] = pd.to_numeric(out["CPK (₹/kg)"], errors="coerce").fillna(0.0).round(2)
+    sort_cols = [c for c in ["Util %", "Route Pair", "Date"] if c in out.columns]
+    if sort_cols:
+        out = out.sort_values(sort_cols, ascending=[True] * len(sort_cols))
+    return out.reset_index(drop=True)
+
+
+def render_excel_download_box(col_w, label_short, file_name, sheets_builder_fn, cache_key, sig, btn_type="secondary"):
+    """Fast on-demand Excel builder: zero slowdown on UI clicks, auto-resets when filters change!"""
+    sig_k = f"_xl_sig_{cache_key}"
+    dat_k = f"_xl_dat_{cache_key}"
+    if st.session_state.get(sig_k) == sig and dat_k in st.session_state:
+        col_w.download_button(
+            f"⬇️ Download {label_short} (.xlsx)",
+            data=st.session_state[dat_k],
+            file_name=file_name,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+            width="stretch",
+            key=f"dl_{cache_key}",
+        )
+    else:
+        if col_w.button(f"📥 Prepare {label_short} + Raw (.xlsx)", key=f"prep_{cache_key}", type=btn_type, width="stretch"):
+            with st.spinner("Building Excel with Logical Raw Data..."):
+                st.session_state[dat_k] = make_single_module_excel(sheets_builder_fn())
+                st.session_state[sig_k] = sig
+            st.rerun()
+
 
 
 # ------------------------------------------------------------------
@@ -501,7 +632,7 @@ def process_south_datasets(dly_list, det_list, rl_list, div30_vehicles=None):
 
 
 
-CACHE_SCHEMA_VER = "v8_clean_int_kgs"
+CACHE_SCHEMA_VER = "v9_raw_logical_excel"
 
 
 def ensure_south_schema(dly_s, mcd_s):
@@ -1009,30 +1140,31 @@ else:
     ov_lh = pd.DataFrame()
     mod_piv = pd.DataFrame()
 
-# Always-fresh Filtered Full Excel bytes (cached strictly by active filter_sig — NEVER stale!)
-if st.session_state.get("_cached_full_sig") != filter_sig:
-    st.session_state["_cached_full_xl"] = make_single_module_excel({
+def _build_full_filtered_sheets():
+    sh = {
         "0_RO_Health_Summary": (ov_ro, f"RO Health Summary ({filter_title})"),
         "0B_LH_Summary": (ov_lh, f"LH-Wise Summary ({filter_title})"),
         "1_Model_Summary": (mod_piv, f"Vehicle Model Summary ({filter_title})"),
         "2_All_Vehicles": (disp_uni(uni_df), f"All Filtered Vehicles ({filter_title})"),
         "3_Rate_Gaps": (rdb_df, f"Same-Branch Rate Gaps ({filter_title})"),
         "4_Tripwise_LH": (tw_df.rename(columns={"Cap_Int": "Cap (kg)", "Carried_Wt": "Carried Wt (kg)", "Total_Cap": "Total Cap (kg)"}), f"Trip-wise Linehaul ({filter_title})"),
-        "5_Missing_Contracts": (handoff_df, f"Missing ERP Contracts ({filter_title})"),
-    })
-    st.session_state["_cached_full_sig"] = filter_sig
+        "5_Missing_Contracts": (handoff_df.rename(columns={"TotalWt": "Total Wt (kg)", "VehicleCapacity": "Cap (kg)"}), f"Missing ERP Contracts ({filter_title})"),
+    }
+    raw_d = format_raw_daily_logical(dly_f)
+    if not raw_d.empty:
+        sh["6_Raw_Daily_Data"] = (raw_d, f"Raw Daily Data — Logical Order ({filter_title})")
+    raw_m = format_raw_mcd_logical(mcd_f)
+    if not raw_m.empty:
+        sh["7_Raw_MCD_Trips"] = (raw_m, f"Raw MCD Trips — Logical Order ({filter_title})")
+    return sh
 
-# Active Filter Strip + 1-Click Filtered Full Excel Download
-af_c1, af_c2 = st.columns([4.3, 1.7])
+# Active Filter Strip + Fast On-Demand Full Filtered Excel (with Logical Raw Data!)
+af_c1, af_c2 = st.columns([4.1, 1.9])
 af_c1.caption(f"Active Filter: **{filter_title}**")
-af_c2.download_button(
-    "Download Active Filter Excel (.xlsx)",
-    data=st.session_state["_cached_full_xl"],
-    file_name=f"South_Filtered_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
-    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    type="primary",
-    width="stretch",
-    key="top_filtered_full_dl",
+render_excel_download_box(
+    af_c2, "Full Filtered Excel",
+    f"South_Filtered_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
+    _build_full_filtered_sheets, "full_top", filter_sig, btn_type="primary",
 )
 
 tab0, tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
@@ -1054,15 +1186,17 @@ with tab0:
     else:
         t0_h1, t0_h2 = st.columns([4.5, 1.5])
         t0_h1.subheader("RO-wise Health Matrix (Critical / Low / High CPK / Saving)")
-        t0_h2.download_button(
-            "Download Tab 0 Excel (.xlsx)",
-            data=make_single_module_excel({
+        def _t0_sheets():
+            sh = {
                 "RO_Health_Matrix": (ov_ro, f"South RO Health Matrix ({filter_title})"),
                 "LH_Group_Summary": (ov_lh, f"LH-Wise Summary ({filter_title})"),
-            }),
-            file_name=f"Tab0_Overall_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch",
-        )
+            }
+            rd = format_raw_daily_logical(dly_f)
+            if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Raw Daily Data ({filter_title})")
+            rm = format_raw_mcd_logical(mcd_f)
+            if not rm.empty: sh["Raw_MCD_Trips"] = (rm, f"Raw MCD Trips ({filter_title})")
+            return sh
+        render_excel_download_box(t0_h2, "Tab 0 Excel", f"Tab0_Overall_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t0_sheets, "tab0", filter_sig)
         st_ov_ro = style_table(
             ov_ro, util_cols=["Util_Pct"], cpk_cols=["CPK"], fail_cols=["Critical_35", "Low_60", "High_CPK_5"],
             saving_cols=["Rate_Gap_Saving"], fmt_map={"Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Cost": "₹{:,.0f}", "Rate_Gap_Saving": "₹{:,.0f}"},
@@ -1096,12 +1230,14 @@ with tab1:
     else:
         t1_h1, t1_h2 = st.columns([4.5, 1.5])
         t1_h1.subheader("Vehicle Model-wise Summary (Click row to see Route Pair / Branch & Vehicles)")
-        t1_h2.download_button(
-            "Download Tab 1 Excel (.xlsx)",
-            data=make_single_module_excel({"Model_Summary": (mod_piv, f"Vehicle Model Summary ({filter_title})")}),
-            file_name=f"Tab1_Model_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch",
-        )
+        def _t1_sheets():
+            sh = {"Model_Summary": (mod_piv, f"Vehicle Model Summary ({filter_title})")}
+            rd = format_raw_daily_logical(dly_f)
+            if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Raw Daily Data ({filter_title})")
+            rm = format_raw_mcd_logical(mcd_f)
+            if not rm.empty: sh["Raw_MCD_Trips"] = (rm, f"Raw MCD Trips ({filter_title})")
+            return sh
+        render_excel_download_box(t1_h2, "Tab 1 Excel", f"Tab1_Model_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t1_sheets, "tab1", filter_sig)
         st_mod = style_table(mod_piv, util_cols=["Util_Pct"], cpk_cols=["CPK"], fail_cols=["Fail_Vehs"], fmt_map={"Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}"})
         ev_mod = st.dataframe(st_mod, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
         if ev_mod and ev_mod.selection.rows and ev_mod.selection.rows[0] < len(mod_piv):
@@ -1113,12 +1249,18 @@ with tab1:
                 fmt_map={"Rate": "₹{:,.0f}", "Total_Cost": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Wt": "{:,.0f}", "Total_Cap": "{:,.0f}"},
             )
             st.dataframe(st_sub_mod, width="stretch", hide_index=True, height=360)
-            st.download_button(
-                f"Download {picked_mod} Vehicles (.xlsx)",
-                data=make_single_module_excel({"Model_Vehicles": (sub_mod, f"{picked_mod} ({filter_title})")}),
-                file_name=f"Model_{re.sub(r'[^A-Za-z0-9]+', '_', picked_mod).strip('_')[:20]}_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="dl_t1_mod_dd",
+            def _t1_dd_sheets():
+                _vset = set(sub_mod["VehicleNo"].unique())
+                sh = {"Model_Vehicles": (sub_mod, f"{picked_mod} ({filter_title})")}
+                rd = format_raw_daily_logical(dly_f, veh_set=_vset)
+                if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Raw Daily Data — {picked_mod} ({filter_title})")
+                rm = format_raw_mcd_logical(mcd_f, veh_set=_vset)
+                if not rm.empty: sh["Raw_MCD_Trips"] = (rm, f"Raw MCD Trips — {picked_mod} ({filter_title})")
+                return sh
+            render_excel_download_box(
+                st, f"{picked_mod} Excel",
+                f"Model_{re.sub(r'[^A-Za-z0-9]+', '_', picked_mod).strip('_')[:20]}_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
+                _t1_dd_sheets, "tab1_dd", (filter_sig, picked_mod),
             )
 
 # ------------------------------------------------------------------
@@ -1139,12 +1281,15 @@ with tab2:
     t2_extra = f" | Status: {status_pick}" if status_pick != "ALL" else ""
     t2_extra += " | CPK > Rs.5" if cpk_only else ""
     t2_tag = filter_tag + (f"_{status_pick.split()[0]}" if status_pick != "ALL" else "") + ("_HighCPK" if cpk_only else "")
-    f3.download_button(
-        "Download Tab 2 Excel (.xlsx)",
-        data=make_single_module_excel({"Vehicles_Util_CPK": (disp_uni(vd_show), f"Vehicle Utilization & CPK ({filter_title}{t2_extra})")}),
-        file_name=f"Tab2_Vehicles_{t2_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch",
-    )
+    def _t2_sheets():
+        _vset = set(vd_show["VehicleNo"].unique()) if not vd_show.empty else set()
+        sh = {"Vehicles_Util_CPK": (disp_uni(vd_show), f"Vehicle Utilization & CPK ({filter_title}{t2_extra})")}
+        rd = format_raw_daily_logical(dly_f, veh_set=_vset)
+        if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Matched Raw Daily Data ({filter_title}{t2_extra})")
+        rm = format_raw_mcd_logical(mcd_f, veh_set=_vset)
+        if not rm.empty: sh["Raw_MCD_Trips"] = (rm, f"Matched Raw MCD Trips ({filter_title}{t2_extra})")
+        return sh
+    render_excel_download_box(f3, "Tab 2 Excel", f"Tab2_Vehicles_{t2_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t2_sheets, "tab2", (filter_sig, status_pick, cpk_only))
     if vd_show.empty:
         st.info("No vehicles match this Status / CPK filter.")
     else:
@@ -1173,7 +1318,15 @@ with tab3:
     if rdb_df.empty:
         st.success("No same-branch rate differences found in active filter.")
     else:
-        t3_h2.download_button("Download Tab 3 Excel (.xlsx)", data=make_single_module_excel({"Rate_Disparity": (rdb_df, f"Same-Branch Rate Gaps ({filter_title})")}), file_name=f"Tab3_RateGaps_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
+        def _t3_sheets():
+            _r_keys = set(zip(rdb_df["RO"], rdb_df["Branch"], rdb_df["Vehicle Model"]))
+            _dw_m = uni_df[uni_df["Mode"] == "Day-wise"]
+            _vset = set(_dw_m.loc[[(r, b, m) in _r_keys for r, b, m in zip(_dw_m["VendorRO"], _dw_m["VendorBranch"], _dw_m["VehicleModel"])], "VehicleNo"].unique())
+            sh = {"Rate_Disparity": (rdb_df, f"Same-Branch Rate Gaps ({filter_title})")}
+            rd = format_raw_daily_logical(dly_f, veh_set=_vset)
+            if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Matched Raw Daily Data — Rate Gap Vehicles ({filter_title})")
+            return sh
+        render_excel_download_box(t3_h2, "Tab 3 Excel", f"Tab3_RateGaps_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t3_sheets, "tab3", filter_sig)
         st_r = style_table(rdb_df, saving_cols=["Est Monthly Saving (Rs)", "Rate Gap (Rs)"], fmt_map={"Min Rate (Rs)": "₹{:,.0f}", "Max Rate (Rs)": "₹{:,.0f}", "Rate Gap (Rs)": "₹{:,.0f}", "Est Monthly Saving (Rs)": "₹{:,.0f}"})
         ev_r = st.dataframe(st_r, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
         if ev_r and ev_r.selection.rows and ev_r.selection.rows[0] < len(rdb_df):
@@ -1191,12 +1344,16 @@ with tab3:
                 fmt_map={"Rate": "₹{:,.0f}", "Total_Cost": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Wt": "{:,.0f}", "Total_Cap": "{:,.0f}"},
             )
             st.dataframe(st_sub_r, width="stretch", hide_index=True)
-            st.download_button(
-                f"Download {row_r['Branch'].split('-')[0].strip()} {row_r['Vehicle Model']} List (.xlsx)",
-                data=make_single_module_excel({"Branch_Vehicles": (sub_r, f"{row_r['Branch']} | {row_r['Vehicle Model']} ({filter_title})")}),
-                file_name=f"RateGap_{row_r['RO']}_{row_r['Branch'].split('-')[0].strip()}_{datetime.date.today():%d_%b_%Y}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key="dl_t3_drill",
+            def _t3_dd_sheets():
+                _vset = set(sub_r["VehicleNo"].unique())
+                sh = {"Branch_Vehicles": (disp_uni(sub_r), f"{row_r['Branch']} | {row_r['Vehicle Model']} ({filter_title})")}
+                rd = format_raw_daily_logical(dly_f, veh_set=_vset)
+                if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Raw Daily Data — {row_r['Branch']} {row_r['Vehicle Model']}")
+                return sh
+            render_excel_download_box(
+                st, f"{row_r['Branch'].split('-')[0].strip()} {row_r['Vehicle Model']} Excel",
+                f"RateGap_{row_r['RO']}_{row_r['Branch'].split('-')[0].strip()}_{datetime.date.today():%d_%b_%Y}.xlsx",
+                _t3_dd_sheets, "tab3_dd", (filter_sig, row_r["RO"], row_r["Branch"], row_r["Vehicle Model"]),
             )
 
 # ------------------------------------------------------------------
@@ -1209,7 +1366,12 @@ with tab4:
         st.info("No trip-wise linehaul records in active filter.")
     else:
         tw_disp = tw_df.rename(columns={"Cap_Int": "Cap (kg)", "Carried_Wt": "Carried Wt (kg)", "Total_Cap": "Total Cap (kg)"})
-        t4_h2.download_button("Download Tab 4 Excel (.xlsx)", data=make_single_module_excel({"Tripwise_Linehaul": (tw_disp, f"Trip-wise Linehaul ({filter_title})")}), file_name=f"Tab4_Linehaul_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
+        def _t4_sheets():
+            sh = {"Tripwise_Linehaul": (tw_disp, f"Trip-wise Linehaul ({filter_title})")}
+            rm = format_raw_mcd_logical(mcd_f, tripwise_only=True)
+            if not rm.empty: sh["Raw_MCD_Trips"] = (rm, f"Matched Raw MCD Trips ({filter_title})")
+            return sh
+        render_excel_download_box(t4_h2, "Tab 4 Excel", f"Tab4_Linehaul_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t4_sheets, "tab4", filter_sig)
         st_tw = style_table(tw_disp, util_cols=["Util_Pct"], cpk_cols=["CPK"], status_cols=["Status"])
         ev_tw = st.dataframe(st_tw, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
         if ev_tw and ev_tw.selection.rows and ev_tw.selection.rows[0] < len(tw_df):
@@ -1227,9 +1389,9 @@ with tab5:
     if handoff_df.empty:
         st.success("Zero missing ERP contracts in active filter!")
     else:
-        t5_h2.download_button("Download Tab 5 Excel (.xlsx)", data=make_single_module_excel({"Missing_Contracts": (handoff_df, f"Missing ERP Contracts ({filter_title})")}), file_name=f"Tab5_Missing_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
-        st.warning(f"{handoff_df['VehicleNo'].nunique()} vehicle(s) across {len(handoff_df)} day(s) have blank ContractType, Capacity, or Rate in ERP.")
         h_disp = handoff_df.rename(columns={"TotalWt": "Total Wt (kg)", "VehicleCapacity": "Cap (kg)"})
+        t5_h2.download_button("⬇️ Download Tab 5 Excel (.xlsx)", data=make_single_module_excel({"Missing_Contracts": (h_disp, f"Missing ERP Contracts ({filter_title})")}), file_name=f"Tab5_Missing_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
+        st.warning(f"{handoff_df['VehicleNo'].nunique()} vehicle(s) across {len(handoff_df)} day(s) have blank ContractType, Capacity, or Rate in ERP.")
         st.dataframe(style_table(h_disp), width="stretch", hide_index=True, height=tbl_h)
 
 # ------------------------------------------------------------------
@@ -1246,12 +1408,8 @@ with tab6:
         file_name=f"Hindi_Notes_{filter_tag}_{datetime.date.today():%d_%b_%Y}.txt",
         mime="text/plain", width="stretch",
     )
-    c_dl2.download_button(
-        "Download Active Filter Full Excel (.xlsx)",
-        data=st.session_state["_cached_full_xl"],
-        file_name=f"South_Filtered_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        type="primary",
-        width="stretch",
-        key="tab6_filtered_full_dl",
+    render_excel_download_box(
+        c_dl2, "Full Filtered Excel",
+        f"South_Filtered_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
+        _build_full_filtered_sheets, "full_tab6", filter_sig, btn_type="primary",
     )
