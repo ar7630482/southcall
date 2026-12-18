@@ -251,7 +251,7 @@ def add_grand_total_row(df, overrides=None, skip_cols=None):
 
     for u_col in ("Util %", "Util_Pct"):
         if u_col in df.columns and u_col not in ov and tot_cap > 0:
-            gt[u_col] = round(tot_wt / tot_cap * 100.0, 1)
+            gt[u_col] = round(min(tot_wt / tot_cap * 100.0, 100.0), 1)
     for c_col in ("CPK", "CPK (₹/kg)"):
         if c_col in df.columns and c_col not in ov and tot_wt > 0:
             gt[c_col] = round(tot_cost / tot_wt, 2)
@@ -392,7 +392,7 @@ def style_table(df, util_cols=None, cpk_cols=None, status_cols=None, saving_cols
             cl = str(col).lower()
             if "util" in cl and "status" not in cl:
                 auto_fmt[col] = "{:.1f}%"
-            elif "cpk" in cl:
+            elif cl == "cpk" or cl.startswith("cpk "):
                 auto_fmt[col] = "₹{:.2f}"
             elif any(k in cl for k in ("cost", "rate", "saving", "gap")):
                 auto_fmt[col] = "₹{:,.0f}"
@@ -446,7 +446,7 @@ def render_exec_html_table(df, height=340, util_cols=None, cpk_cols=None, status
                 fv = float(val)
                 if "util" in cl and "status" not in cl:
                     disp = f"{fv:.1f}%"
-                elif "cpk" in cl:
+                elif cl == "cpk" or cl.startswith("cpk "):
                     disp = f"₹{fv:.2f}"
                 elif any(k in cl for k in ("cost", "rate", "saving", "gap")):
                     disp = f"₹{fv:,.0f}"
@@ -519,7 +519,7 @@ def _write_styled_sheet_2013(writer, df_in, sheet_name, title_txt):
         c_low = str(col_name).lower()
         if "util" in c_low and "status" not in c_low:
             col_kinds.append("pct")
-        elif "cpk" in c_low:
+        elif c_low == "cpk" or c_low.startswith("cpk "):
             col_kinds.append("cpk")
         elif any(k in c_low for k in ("cost", "rate", "saving", "gap")):
             col_kinds.append("inr")
@@ -564,7 +564,7 @@ def _write_styled_sheet_2013(writer, df_in, sheet_name, title_txt):
                 ws.conditional_format(cf_start_r, ci, last_r, ci, {"type": "cell", "criteria": "<", "value": 0.6, "format": cf_fail})
                 ws.conditional_format(cf_start_r, ci, last_r, ci, {"type": "cell", "criteria": "between", "minimum": 0.6, "maximum": 0.7999, "format": cf_warn})
                 ws.conditional_format(cf_start_r, ci, last_r, ci, {"type": "cell", "criteria": ">=", "value": 0.8, "format": cf_good})
-            elif "cpk" in c_low:
+            elif c_low == "cpk" or c_low.startswith("cpk "):
                 ws.conditional_format(cf_start_r, ci, last_r, ci, {"type": "cell", "criteria": ">", "value": 5.0, "format": cf_fail})
             elif "status" in c_low:
                 ws.conditional_format(cf_start_r, ci, last_r, ci, {"type": "text", "criteria": "containing", "value": "CRITICAL", "format": cf_fail})
@@ -692,7 +692,7 @@ def format_raw_daily_logical(df_d, veh_set=None):
         if ic in out.columns:
             out[ic] = pd.to_numeric(out[ic], errors="coerce").fillna(0).round(0).astype(int)
     if "Util %" in out.columns:
-        out["Util %"] = pd.to_numeric(out["Util %"], errors="coerce").fillna(0.0).round(1)
+        out["Util %"] = pd.to_numeric(out["Util %"], errors="coerce").fillna(0.0).clip(lower=0.0, upper=100.0).round(1)
     if "CPK (₹/kg)" in out.columns:
         out["CPK (₹/kg)"] = pd.to_numeric(out["CPK (₹/kg)"], errors="coerce").fillna(0.0).round(2)
     sort_cols = [c for c in ["Util %", "RO", "Vehicle No", "Date"] if c in out.columns]
@@ -738,7 +738,7 @@ def format_raw_mcd_logical(df_m, veh_set=None, tripwise_only=False):
         if ic in out.columns:
             out[ic] = pd.to_numeric(out[ic], errors="coerce").fillna(0).round(0).astype(int)
     if "Util %" in out.columns:
-        out["Util %"] = pd.to_numeric(out["Util %"], errors="coerce").fillna(0.0).round(1)
+        out["Util %"] = pd.to_numeric(out["Util %"], errors="coerce").fillna(0.0).clip(lower=0.0, upper=100.0).round(1)
     if "CPK (₹/kg)" in out.columns:
         out["CPK (₹/kg)"] = pd.to_numeric(out["CPK (₹/kg)"], errors="coerce").fillna(0.0).round(2)
     sort_cols = [c for c in ["Util %", "Route Pair", "Date"] if c in out.columns]
@@ -874,7 +874,7 @@ def process_south_datasets(dly_list, det_list, rl_list, div30_vehicles=None):
         ct_d == "FIXED PER MONTH", (dly_s["ContractCost"] / d_div).round(2),
         np.where(ct_d == "FIXED PER DAY", dly_s["ContractCost"].round(2), dly_s["TotalCost"].round(2)),
     )
-    dly_s["Day_Util_Pct"] = np.where(dly_s["VehicleCapacity"] > 0, (dly_s["TotalWt"] / dly_s["VehicleCapacity"] * 100.0).round(1), 0.0)
+    dly_s["Day_Util_Pct"] = np.where(dly_s["VehicleCapacity"] > 0, np.minimum(dly_s["TotalWt"] / dly_s["VehicleCapacity"] * 100.0, 100.0).round(1), 0.0)
     dly_s["Day_CPK"] = np.where(dly_s["TotalWt"] > 0, (dly_s["Calc_Cost"] / dly_s["TotalWt"]).round(2), 0.0)
     dly_s["LH_Group"] = dly_s["Primary_Type"].apply(map_lh_group)
 
@@ -907,14 +907,14 @@ def process_south_datasets(dly_list, det_list, rl_list, div30_vehicles=None):
         np.where(ct_m == "FIXED PER DAY", (mcd_s["ContractCost_Raw"] * mcd_s["Trips"]) / day_t,
                  mcd_s["ContractCost_Raw"] * mcd_s["Trips"]),
     ).round(2)
-    mcd_s["Trip_Util_Pct"] = np.where(mcd_s["Cap"] > 0, (mcd_s["Wt"] / mcd_s["Cap"] * 100.0).round(1), 0.0)
+    mcd_s["Trip_Util_Pct"] = np.where(mcd_s["Cap"] > 0, np.minimum(mcd_s["Wt"] / mcd_s["Cap"] * 100.0, 100.0).round(1), 0.0)
     mcd_s["Trip_CPK"] = np.where(mcd_s["Wt"] > 0, (mcd_s["Cost"] / mcd_s["Wt"]).round(2), 0.0)
     mcd_s["LH_Group"] = mcd_s["Final_Type"].apply(map_lh_group)
     return dly_s, mcd_s
 
 
 
-CACHE_SCHEMA_VER = "v13_admin_fast"
+CACHE_SCHEMA_VER = "v14_util_cap100_clean"
 
 
 def ensure_south_schema(dly_s, mcd_s):
@@ -940,6 +940,7 @@ def ensure_south_schema(dly_s, mcd_s):
             dly_s["Missing_Contract"] = ct_d.isin(["", "NAN", "NONE", "NULL"]) | (dly_s["VehicleCapacity"] <= 0) | (dly_s["ContractCost"] <= 0)
         else:
             dly_s["Missing_Contract"] = dly_s["Missing_Contract"].fillna(False).astype(bool)
+        dly_s["Day_Util_Pct"] = dly_s["Day_Util_Pct"].clip(lower=0.0, upper=100.0).round(1)
         dly_s["LH_Group"] = dly_s["Primary_Type"].apply(map_lh_group)
 
     if not mcd_s.empty:
@@ -964,6 +965,7 @@ def ensure_south_schema(dly_s, mcd_s):
             mcd_s["Direction"] = mcd_s["Origin"] + " -> " + mcd_s["Dest"]
         else:
             mcd_s["Direction"] = mcd_s["Direction"].fillna("UNKNOWN").astype(str).str.strip()
+        mcd_s["Trip_Util_Pct"] = mcd_s["Trip_Util_Pct"].clip(lower=0.0, upper=100.0).round(1)
         mcd_s["South_RO"] = mcd_s.apply(_south_ro_of_trip, axis=1)
         mcd_s["LH_Group"] = mcd_s["Final_Type"].apply(map_lh_group)
 
@@ -1094,7 +1096,7 @@ def build_unified_vehicle_table(dly_sub, mcd_sub, _v=CACHE_SCHEMA_VER):
         return pd.DataFrame()
 
     df_all = pd.concat(parts, ignore_index=True)
-    df_all["Util_Pct"] = np.where(df_all["Total_Cap"] > 0, (df_all["Total_Wt"] / df_all["Total_Cap"] * 100.0).round(1), 0.0)
+    df_all["Util_Pct"] = np.where(df_all["Total_Cap"] > 0, np.minimum(df_all["Total_Wt"] / df_all["Total_Cap"] * 100.0, 100.0).round(1), 0.0)
     df_all["CPK"] = np.where(df_all["Total_Wt"] > 0, (df_all["Total_Cost"] / df_all["Total_Wt"]).round(2), 0.0)
     for ic in ["Cap", "Rate", "Units", "Total_Wt", "Total_Cap", "Total_Cost", "MCD_Wt", "OFD_Wt", "Pickup_Wt", "Coloader_Wt"]:
         if ic in df_all.columns:
@@ -1166,7 +1168,7 @@ def build_tripwise_pair_table(mcd_sub, _v=CACHE_SCHEMA_VER):
         Vendors=("VendorName", lambda s: ", ".join(sorted(set(x for x in s if x))[:3])),
     ).reset_index()
     g["Total_Cap"] = g["Trips"] * g["Cap_Int"]
-    g["Util_Pct"] = np.where(g["Total_Cap"] > 0, (g["Carried_Wt"] / g["Total_Cap"] * 100.0).round(1), 0.0)
+    g["Util_Pct"] = np.where(g["Total_Cap"] > 0, np.minimum(g["Carried_Wt"] / g["Total_Cap"] * 100.0, 100.0).round(1), 0.0)
     g["CPK"] = np.where(g["Carried_Wt"] > 0, (g["Total_Cost"] / g["Carried_Wt"]).round(2), 0.0)
     g["Per_Trip_Cost"] = np.where(g["Trips"] > 0, (g["Total_Cost"] / g["Trips"]).round(0), 0.0)
     g["Status"] = np.where(g["Util_Pct"] < 60.0, "FAIL (<60%)", np.where(g["Util_Pct"] >= 80.0, "GOOD (>=80%)", "WATCH (60-80%)"))
@@ -2148,7 +2150,7 @@ def render_network_utilization_module():
     tot_ven = int(uni_df["Vendor"].nunique()) if not uni_df.empty else 0
     crit_v = int(uni_df.loc[uni_df["Util_Pct"] < 35.0, "VehicleNo"].nunique()) if not uni_df.empty else 0
     low_v = int(uni_df.loc[uni_df["Util_Pct"] < 60.0, "VehicleNo"].nunique()) if not uni_df.empty else 0
-    h_util = (uni_df["Total_Wt"].sum() / uni_df["Total_Cap"].sum() * 100.0) if (not uni_df.empty and uni_df["Total_Cap"].sum() > 0) else 0.0
+    h_util = min(uni_df["Total_Wt"].sum() / uni_df["Total_Cap"].sum() * 100.0, 100.0) if (not uni_df.empty and uni_df["Total_Cap"].sum() > 0) else 0.0
     h_cpk = (uni_df["Total_Cost"].sum() / uni_df["Total_Wt"].sum()) if (not uni_df.empty and uni_df["Total_Wt"].sum() > 0) else 0.0
     sav_tot = int(rdb_df["Est Monthly Saving (Rs)"].sum()) if not rdb_df.empty else 0
 
@@ -2175,7 +2177,7 @@ def render_network_utilization_module():
             Total_Cap=("Total_Cap", "sum"),
             Total_Cost=("Total_Cost", "sum"),
         ).reset_index()
-        ov_ro["Util_Pct"] = np.where(ov_ro["Total_Cap"] > 0, (ov_ro["Total_Wt"] / ov_ro["Total_Cap"] * 100.0).round(1), 0.0)
+        ov_ro["Util_Pct"] = np.where(ov_ro["Total_Cap"] > 0, np.minimum(ov_ro["Total_Wt"] / ov_ro["Total_Cap"] * 100.0, 100.0).round(1), 0.0)
         ov_ro["CPK"] = np.where(ov_ro["Total_Wt"] > 0, (ov_ro["Total_Cost"] / ov_ro["Total_Wt"]).round(2), 0.0)
         if not rdb_df.empty:
             rsav = rdb_df.groupby("RO")["Est Monthly Saving (Rs)"].sum().reset_index().rename(columns={"RO": "VendorRO", "Est Monthly Saving (Rs)": "Rate_Gap_Saving"})
@@ -2202,7 +2204,7 @@ def render_network_utilization_module():
             Total_Cap=("Total_Cap", "sum"),
             Total_Cost=("Total_Cost", "sum"),
         ).reset_index()
-        ov_lh["Util %"] = np.where(ov_lh["Total_Cap"] > 0, (ov_lh["Total_Wt"] / ov_lh["Total_Cap"] * 100.0).round(1), 0.0)
+        ov_lh["Util %"] = np.where(ov_lh["Total_Cap"] > 0, np.minimum(ov_lh["Total_Wt"] / ov_lh["Total_Cap"] * 100.0, 100.0).round(1), 0.0)
         ov_lh["CPK"] = np.where(ov_lh["Total_Wt"] > 0, (ov_lh["Total_Cost"] / ov_lh["Total_Wt"]).round(2), 0.0)
         ov_lh["Total Wt (kg)"] = ov_lh["Total_Wt"].round(0).astype(int)
         ov_lh["Total Cap (kg)"] = ov_lh["Total_Cap"].round(0).astype(int)
@@ -2223,7 +2225,7 @@ def render_network_utilization_module():
             W=("Total_Wt", "sum"), C=("Total_Cap", "sum"), Cost=("Total_Cost", "sum"),
         )
         mod_piv["Cap (kg)"] = mu["Cap_Disp"]
-        mod_piv["Util %"] = np.where(mu["C"] > 0, (mu["W"] / mu["C"] * 100.0).round(1), 0.0)
+        mod_piv["Util %"] = np.where(mu["C"] > 0, np.minimum(mu["W"] / mu["C"] * 100.0, 100.0).round(1), 0.0)
         mod_piv["CPK"] = np.where(mu["W"] > 0, (mu["Cost"] / mu["W"]).round(2), 0.0)
         mod_piv["Fail Vehs"] = mu["Fail_Vehs"].astype(int)
         mod_piv["Total Vehs"] = mu["Total_Vehicles"].astype(int)
@@ -2261,9 +2263,9 @@ def render_network_utilization_module():
             "0B_LH_Summary": (ov_lh_gt, f"LH-Wise Summary ({filter_title})"),
             "1_Model_Summary": (mod_piv_gt, f"Vehicle Model Summary ({filter_title})"),
             "2_All_Vehicles": (add_grand_total_row(disp_uni(uni_df)), f"All Filtered Vehicles ({filter_title})"),
-            "3_Rate_Gaps": (add_grand_total_row(rdb_df), f"Same-Branch Rate Gaps ({filter_title})"),
+            "3_Rate_Gaps": (add_grand_total_row(rdb_df, skip_cols=["Cap (kg)", "Rate Gap (Rs)", "Min Rate (Rs)", "Max Rate (Rs)"]), f"Same-Branch Rate Gaps ({filter_title})"),
             "4_Tripwise_LH": (add_grand_total_row(tw_df.rename(columns={"Route_Pair": "Route Pair", "Util_Pct": "Util %", "Per_Trip_Cost": "Per Trip Cost", "Total_Cost": "Total Cost", "Cap_Int": "Cap (kg)", "Carried_Wt": "Carried Wt (kg)", "Total_Cap": "Total Cap (kg)", "Final_Type": "Segment", "Origin_RO": "Origin RO", "Dest_RO": "Dest RO"})), f"Trip-wise Linehaul ({filter_title})"),
-            "5_Missing_Contracts": (add_grand_total_row(handoff_df.rename(columns={"TotalWt": "Total Wt (kg)", "VehicleCapacity": "Cap (kg)"})), f"Missing ERP Contracts ({filter_title})"),
+            "5_Missing_Contracts": (add_grand_total_row(handoff_df.rename(columns={"VehicleNo": "Vehicle No", "VendorRO": "RO", "VendorBranch": "Branch", "VehicleModel": "Vehicle Model", "VehicleCapacity": "Cap (kg)", "TotalWt": "Total Wt (kg)", "VendorName": "Vendor", "Primary_Type": "Primary Type", "ContractType": "Contract Type", "ContractCost": "ERP Rate"}).assign(**{"Cap (kg)": lambda x: pd.to_numeric(x["Cap (kg)"], errors="coerce").fillna(0).round(0).astype(int), "Total Wt (kg)": lambda x: pd.to_numeric(x["Total Wt (kg)"], errors="coerce").fillna(0).round(0).astype(int), "ERP Rate": lambda x: pd.to_numeric(x["ERP Rate"], errors="coerce").fillna(0).round(0).astype(int)}), overrides={"RO": f"{handoff_df['VehicleNo'].nunique()} Vehs", "Date": f"{len(handoff_df):,} Days"}) if not handoff_df.empty else pd.DataFrame(), f"Missing ERP Contracts ({filter_title})"),
         }
         raw_d = format_raw_daily_logical(dly_f)
         if not raw_d.empty:
@@ -2446,7 +2448,7 @@ def render_network_utilization_module():
         if rdb_df.empty:
             st.success("No same-branch rate differences found in active filter.")
         else:
-            rdb_gt = add_grand_total_row(rdb_df)
+            rdb_gt = add_grand_total_row(rdb_df, skip_cols=["Cap (kg)", "Rate Gap (Rs)", "Min Rate (Rs)", "Max Rate (Rs)"])
             def _t3_sheets():
                 _r_keys = set(zip(rdb_df["RO"], rdb_df["Branch"], rdb_df["Vehicle Model"]))
                 _dw_m = uni_df[uni_df["Mode"] == "Day-wise"]
@@ -2543,7 +2545,10 @@ def render_network_utilization_module():
                 "VehicleNo": "Vehicle No", "VendorRO": "RO", "VendorBranch": "Branch",
                 "VehicleModel": "Vehicle Model", "VehicleCapacity": "Cap (kg)", "TotalWt": "Total Wt (kg)",
                 "VendorName": "Vendor", "Primary_Type": "Primary Type", "ContractType": "Contract Type", "ContractCost": "ERP Rate",
-            })
+            }).copy()
+            for _hc in ("Cap (kg)", "Total Wt (kg)", "ERP Rate"):
+                if _hc in h_disp.columns:
+                    h_disp[_hc] = pd.to_numeric(h_disp[_hc], errors="coerce").fillna(0).round(0).astype(int)
             h_disp_gt = add_grand_total_row(h_disp, overrides={"RO": f"{handoff_df['VehicleNo'].nunique()} Vehs", "Date": f"{len(handoff_df):,} Days"})
             t5_h2.download_button("⬇️ Download Tab 5 Excel (.xlsx)", data=make_single_module_excel({"Missing_Contracts": (h_disp_gt, f"Missing ERP Contracts ({filter_title})")}), file_name=f"Tab5_Missing_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
             st.warning(f"{handoff_df['VehicleNo'].nunique()} vehicle(s) across {len(handoff_df)} day(s) have blank ContractType, Capacity, or Rate in ERP.")
