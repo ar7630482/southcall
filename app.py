@@ -58,32 +58,35 @@ st.markdown(
         font-size: 1.45rem !important;
         font-weight: 700 !important;
     }
+    /* Crisp dark labels everywhere */
+    label, .stSelectbox label, .stTextInput label, .stToggle label, p {
+        color: #1E293B !important;
+        font-weight: 600 !important;
+    }
     /* Clean Tabs */
     .stTabs [data-baseweb="tab-list"] {
         gap: 6px;
-        border-bottom: 2px solid #E2E8F0;
+        border-bottom: 2px solid #CBD5E1;
     }
     .stTabs [data-baseweb="tab"] {
-        background-color: #F8FAFC;
-        border: 1px solid #E2E8F0;
-        border-bottom: none;
-        border-radius: 6px 6px 0 0;
-        padding: 8px 16px;
-        color: #334155;
-        font-weight: 600;
+        background-color: #F1F5F9 !important;
+        border: 1px solid #CBD5E1 !important;
+        border-bottom: none !important;
+        border-radius: 6px 6px 0 0 !important;
+        padding: 8px 16px !important;
+        color: #1E293B !important;
+        font-weight: 600 !important;
+    }
+    .stTabs [data-baseweb="tab"] p {
+        color: #1E293B !important;
     }
     .stTabs [aria-selected="true"] {
         background-color: #1B365D !important;
         color: #FFFFFF !important;
         border-color: #1B365D !important;
     }
-    /* Filter strip container */
-    .filter-box {
-        background-color: #F8FAFC;
-        border: 1px solid #E2E8F0;
-        border-radius: 8px;
-        padding: 10px 14px 4px 14px;
-        margin-bottom: 12px;
+    .stTabs [aria-selected="true"] p {
+        color: #FFFFFF !important;
     }
     </style>
     """,
@@ -158,7 +161,19 @@ def _style_saving(val):
         return ""
 
 
-def style_table(df, util_cols=None, cpk_cols=None, status_cols=None, saving_cols=None, fmt_map=None):
+def _style_fails(val):
+    try:
+        v = float(val)
+        if v >= 20:
+            return "background-color: #FECACA; color: #7F1D1D; font-weight: 700;"
+        if v > 0:
+            return "background-color: #FEF3C7; color: #92400E; font-weight: 700;"
+        return "background-color: #DCFCE7; color: #166534; font-weight: 600;"
+    except Exception:
+        return ""
+
+
+def style_table(df, util_cols=None, cpk_cols=None, status_cols=None, saving_cols=None, fail_cols=None, fmt_map=None):
     styler = df.style
     if util_cols:
         for c in util_cols:
@@ -176,6 +191,10 @@ def style_table(df, util_cols=None, cpk_cols=None, status_cols=None, saving_cols
         for c in saving_cols:
             if c in df.columns:
                 styler = styler.map(_style_saving, subset=[c])
+    if fail_cols:
+        for c in fail_cols:
+            if c in df.columns:
+                styler = styler.map(_style_fails, subset=[c])
     if fmt_map:
         valid_fmt = {k: v for k, v in fmt_map.items() if k in df.columns}
         if valid_fmt:
@@ -613,7 +632,6 @@ tbl_h = 620 if full_screen else 390
 # ------------------------------------------------------------------
 # TOP CASCADING FILTER BAR (PERIOD, RO, BRANCH, LH-WISE, VEHICLE TYPE, SEARCH)
 # ------------------------------------------------------------------
-st.markdown('<div class="filter-box">', unsafe_allow_html=True)
 f_c1, f_c2, f_c3, f_c4, f_c5, f_c6 = st.columns([1.25, 1.0, 1.35, 1.05, 1.2, 1.15])
 
 periods = ["Both Months (Combined)"] + sorted(dly_s["Period"].unique().tolist())
@@ -636,7 +654,6 @@ mod_opts = ["ALL MODELS"] + sorted(_tmp_m["VehicleModel"].dropna().unique().toli
 sel_model = f_c5.selectbox("Vehicle Type / Model", mod_opts, index=0)
 
 q_search = f_c6.text_input("Search", placeholder="Vehicle / Vendor / Route").strip().upper()
-st.markdown("</div>", unsafe_allow_html=True)
 
 # Apply Top Filters
 dly_f = dly_s.copy()
@@ -729,6 +746,7 @@ with tab1:
         ro_cnt,
         util_cols=["Util_Pct"],
         cpk_cols=["CPK"],
+        fail_cols=["Fail_Vehs"],
         fmt_map={"Total_Cost_Rs": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Wt_MT": "{:,.1f}"},
     )
     ev_ro = st.dataframe(st_ro, width="stretch", hide_index=True, on_select="rerun", selection_mode="single-row")
@@ -754,7 +772,7 @@ with tab1:
     else:
         mod_piv = mod_piv.sort_values("Total_Vehicles", ascending=False).reset_index()
 
-    st_mod = style_table(mod_piv, util_cols=["Util_Pct"], cpk_cols=["CPK"], fmt_map={"Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}"})
+    st_mod = style_table(mod_piv, util_cols=["Util_Pct"], cpk_cols=["CPK"], fail_cols=["Fail_Vehs"], fmt_map={"Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}"})
     ev_mod = st.dataframe(st_mod, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
     if ev_mod and ev_mod.selection.rows:
         picked_mod = mod_piv.iloc[ev_mod.selection.rows[0]]["VehicleModel"]
@@ -784,6 +802,7 @@ with tab2:
         vd_show,
         util_cols=["Util_Pct"],
         cpk_cols=["CPK"],
+        fail_cols=["Fail_Vehs"],
         status_cols=["Status"],
         fmt_map={"Rate": "₹{:,.0f}", "Total_Cost": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Wt": "{:,.0f}", "Day_Cap": "{:,.0f}"},
     )
@@ -806,7 +825,7 @@ with tab3:
     else:
         st_r = style_table(
             rdb_df,
-            saving_cols=["Est Monthly Saving (Rs)"],
+            saving_cols=["Est Monthly Saving (Rs)", "Rate Gap (Rs)"],
             fmt_map={"Min Rate (Rs)": "₹{:,.0f}", "Max Rate (Rs)": "₹{:,.0f}", "Rate Gap (Rs)": "₹{:,.0f}", "Est Monthly Saving (Rs)": "₹{:,.0f}"},
         )
         ev_r = st.dataframe(st_r, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
