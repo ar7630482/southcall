@@ -1,6 +1,7 @@
 import io
 import os
 import re
+import html as _html
 import zipfile
 import datetime
 import lxml.etree as ET
@@ -1095,7 +1096,7 @@ BUCKET_LABELS = [
 ]
 STUCK_BUCKETS = ["Draft", "Cost Control Pending", "Finance Pending", "Finance Hold"]
 EXCLUDED_STATUSES = {"CANCELLED", "DECLINED", "FAILED"}
-CACHE_VER = "pay_v1_exec"
+CACHE_VER = "pay_v2_highlights_fixed"
 
 # Default RO -> Zone mapping (used when Ro & Branch list is not present)
 RO_ZONE_FALLBACK = {
@@ -1312,11 +1313,22 @@ def load_uploaded_payment(file_bytes, file_name, _v=CACHE_VER):
 # ------------------------------------------------------------------
 # STYLING & EXECUTIVE HTML + EXCEL 2013 WRITERS
 # ------------------------------------------------------------------
+def _extract_pct_cnt_pair(val):
+    s = str(val or "")
+    m_p = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*%", s)
+    m_c = re.search(r"\(([0-9,]+)\)", s)
+    pct = float(m_p.group(1)) if m_p else None
+    cnt = int(m_c.group(1).replace(",", "")) if m_c else None
+    return pct, cnt
+
+
 def _style_bucket_cell(val):
     s = str(val or "").upper()
     if "HOLD" in s or "DRAFT" in s or "30+" in s:
+        return "background-color: #FECACA; color: #7F1D1D; font-weight: 700; text-align: center;"
+    if "16-30" in s:
         return "background-color: #FEE2E2; color: #991B1B; font-weight: 700; text-align: center;"
-    if "PENDING" in s and "PAID" not in s:
+    if "8-15" in s or ("PENDING" in s and "PAID" not in s):
         return "background-color: #FEF3C7; color: #92400E; font-weight: 600; text-align: center;"
     if "PAID" in s or "0-7" in s:
         return "background-color: #DCFCE7; color: #166534; font-weight: 700; text-align: center;"
@@ -1337,15 +1349,76 @@ def _style_days(val):
         return "text-align: center;"
 
 
+def _style_pay_stuck_num(val, red_hi=20, red_lo=5):
+    try:
+        v = float(val)
+        if v >= red_hi:
+            return "background-color: #FECACA; color: #7F1D1D; font-weight: 700; text-align: center;"
+        if v >= red_lo:
+            return "background-color: #FEE2E2; color: #991B1B; font-weight: 700; text-align: center;"
+        if v > 0:
+            return "background-color: #FEF3C7; color: #92400E; font-weight: 700; text-align: center;"
+        return "background-color: #DCFCE7; color: #166534; font-weight: 600; text-align: center;"
+    except Exception:
+        return "text-align: center;"
+
+
+def _style_pay_paid_pct(val):
+    pct, _ = _extract_pct_cnt_pair(val)
+    if pct is None:
+        return "text-align: center;"
+    if pct < 60.0:
+        return "background-color: #FECACA; color: #7F1D1D; font-weight: 700; text-align: center;"
+    if pct < 80.0:
+        return "background-color: #FEF3C7; color: #92400E; font-weight: 600; text-align: center;"
+    return "background-color: #DCFCE7; color: #166534; font-weight: 700; text-align: center;"
+
+
+def _style_pay_crit_bkt_pct(val):
+    pct, cnt = _extract_pct_cnt_pair(val)
+    if cnt is None:
+        return "text-align: center;"
+    if cnt == 0:
+        return "background-color: #DCFCE7; color: #166534; font-weight: 600; text-align: center;"
+    if (pct is not None and pct >= 10.0) or cnt >= 10:
+        return "background-color: #FECACA; color: #7F1D1D; font-weight: 700; text-align: center;"
+    return "background-color: #FEE2E2; color: #991B1B; font-weight: 700; text-align: center;"
+
+
+def _style_pay_warn_bkt_pct(val):
+    pct, cnt = _extract_pct_cnt_pair(val)
+    if cnt is None:
+        return "text-align: center;"
+    if cnt == 0:
+        return "background-color: #DCFCE7; color: #166534; font-weight: 600; text-align: center;"
+    if (pct is not None and pct >= 15.0) or cnt >= 15:
+        return "background-color: #FEE2E2; color: #991B1B; font-weight: 700; text-align: center;"
+    return "background-color: #FEF3C7; color: #92400E; font-weight: 600; text-align: center;"
+
+
 def style_pay_df(df, status_cols=None, days_cols=None):
     styler = df.style.set_properties(**{"text-align": "center"})
     styler = styler.set_table_styles([{"selector": "th", "props": [("text-align", "center")]}])
+
+    # Auto-highlight Payment Summary failure/stuck columns cleanly
+    if "Stuck Bills" in df.columns:
+        styler = styler.map(lambda v: _style_pay_stuck_num(v, 20, 5), subset=["Stuck Bills"])
+    if "Payment Pending / Paid" in df.columns:
+        styler = styler.map(_style_pay_paid_pct, subset=["Payment Pending / Paid"])
+    for cc in ["Draft", "Finance Hold"]:
+        if cc in df.columns:
+            styler = styler.map(_style_pay_crit_bkt_pct, subset=[cc])
+    for wc in ["Cost Control Pending", "Finance Pending"]:
+        if wc in df.columns:
+            styler = styler.map(_style_pay_warn_bkt_pct, subset=[wc])
+
     for c in (status_cols or []):
         if c in df.columns:
             styler = styler.map(_style_bucket_cell, subset=[c])
     for c in (days_cols or []):
         if c in df.columns:
             styler = styler.map(_style_days, subset=[c])
+
     auto_fmt = {}
     for col in df.columns:
         if pd.api.types.is_numeric_dtype(df[col]) and not pd.api.types.is_bool_dtype(df[col]):
@@ -1359,12 +1432,13 @@ def style_pay_df(df, status_cols=None, days_cols=None):
     return styler
 
 
-def render_pay_html_table(df, height=380, status_cols=None, days_cols=None):
+def render_pay_html_table(df, height=380, status_cols=None, days_cols=None, fail_cols=None):
     if df is None or df.empty:
         st.info("No records available.")
         return
     s_set = set(status_cols or [])
     d_set = set(days_cols or [])
+    f_set = set(fail_cols or [])
     ths = "".join(f"<th>{_html.escape(str(c))}</th>" for c in df.columns)
     rows_html = []
     for _, row in df.iterrows():
@@ -1372,7 +1446,21 @@ def render_pay_html_table(df, height=380, status_cols=None, days_cols=None):
         for col in df.columns:
             val = row[col]
             cl = str(col).lower()
-            st_css = _style_bucket_cell(val) if col in s_set else (_style_days(val) if col in d_set else "")
+            st_css = ""
+            if col in s_set:
+                st_css = _style_bucket_cell(val)
+            elif col in d_set:
+                st_css = _style_days(val)
+            elif col in f_set:
+                if "30+" in cl:
+                    st_css = _style_pay_stuck_num(val, 10, 1)
+                elif "16-30" in cl:
+                    st_css = _style_pay_stuck_num(val, 25, 5)
+                elif "8-15" in cl:
+                    st_css = "background-color: #FEF3C7; color: #92400E; font-weight: 600; text-align: center;" if (pd.notna(val) and float(val) > 0) else "background-color: #DCFCE7; color: #166534; font-weight: 600; text-align: center;"
+                else:
+                    st_css = _style_pay_stuck_num(val, 50, 10)
+
             if pd.isna(val):
                 disp = "-"
             elif isinstance(val, (int, float, np.integer, np.floating)) and not isinstance(val, bool):
@@ -1473,6 +1561,12 @@ def _write_pay_sheet_2013(writer, df_in, sheet_name, title_txt):
         if "days pending" in cl:
             ws.conditional_format(start_r, ci, last_r, ci, {"type": "cell", "criteria": ">", "value": 15, "format": cf_fail})
             ws.conditional_format(start_r, ci, last_r, ci, {"type": "cell", "criteria": "between", "minimum": 8, "maximum": 15, "format": cf_warn})
+        elif any(k in cl for k in ("stuck bills", "30+ days", "16-30 days")):
+            ws.conditional_format(start_r, ci, last_r, ci, {"type": "cell", "criteria": ">=", "value": 5, "format": cf_fail})
+            ws.conditional_format(start_r, ci, last_r, ci, {"type": "cell", "criteria": "between", "minimum": 1, "maximum": 4, "format": cf_warn})
+            ws.conditional_format(start_r, ci, last_r, ci, {"type": "cell", "criteria": "==", "value": 0, "format": cf_good})
+        elif "8-15 days" in cl:
+            ws.conditional_format(start_r, ci, last_r, ci, {"type": "cell", "criteria": ">", "value": 0, "format": cf_warn})
         elif "bucket" in cl or "status" in cl:
             ws.conditional_format(start_r, ci, last_r, ci, {"type": "text", "criteria": "containing", "value": "Hold", "format": cf_fail})
             ws.conditional_format(start_r, ci, last_r, ci, {"type": "text", "criteria": "containing", "value": "Draft", "format": cf_fail})
@@ -2192,7 +2286,7 @@ def render_payment_status_module():
             st.info(f"Invoices for **{picked_g}** (sorted by highest Days Pending)")
             sub_g = df_f[g_clean == picked_g].sort_values(["Days Pending", "Amount"], ascending=[False, False])
             sub_disp = format_detailed_invoices_logical(sub_g.head(300))
-            render_pay_html_table(sub_disp, height=360, status_cols=["Payment Bucket", "Aging Bucket"], days_cols=["Days Pending"])
+            render_pay_html_table(sub_disp, height=360, status_cols=["Payment Bucket", "ERP Status", "Aging Bucket"], days_cols=["Days Pending"])
             render_pay_excel_box(
                 st, f"{picked_g[:20]} Invoices Excel",
                 f"Invoices_{re.sub(r'[^A-Za-z0-9]+', '_', picked_g).strip('_')[:20]}_{datetime.date.today():%d_%b_%Y}.xlsx",
@@ -2203,6 +2297,7 @@ def render_payment_status_module():
     # ------------------------------------------------------------------
     # TAB 2: STUCK BILLS & AGING ESCALATION
     # ------------------------------------------------------------------
+    age_tbl = pd.DataFrame()
     with tab2:
         if stuck_df.empty:
             st.success("Zero stuck bills in active filter!")
@@ -2227,12 +2322,12 @@ def render_payment_status_module():
                     "Stuck_Raw_Invoices": (format_detailed_invoices_logical(stuck_df.sort_values(["Days Pending", "Amount"], ascending=[False, False])), f"Stuck Bills Detailed ({filter_title})"),
                 }
             render_pay_excel_box(t2_c2, "Stuck Bills Excel", f"Stuck_Bills_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t2_xl, "pay_t2", filter_sig)
-            render_pay_html_table(age_tbl, height=240, status_cols=["Payment Bucket"])
+            render_pay_html_table(age_tbl, height=240, status_cols=["Payment Bucket"], fail_cols=["Total Stuck Bills", "30+ Days (Critical)", "16-30 Days", "8-15 Days"])
 
             st.markdown("---")
             st.subheader("Top Stuck Bills (Oldest & Highest Amount First)")
             stuck_disp = format_detailed_invoices_logical(stuck_df.sort_values(["Days Pending", "Amount"], ascending=[False, False]).head(300))
-            render_pay_html_table(stuck_disp, height=tbl_h, status_cols=["Payment Bucket", "Aging Bucket"], days_cols=["Days Pending"])
+            render_pay_html_table(stuck_disp, height=tbl_h, status_cols=["Payment Bucket", "ERP Status", "Aging Bucket"], days_cols=["Days Pending"])
 
     # ------------------------------------------------------------------
     # TAB 3: DETAILED INVOICES
@@ -2247,7 +2342,7 @@ def render_payment_status_module():
             lambda: {"Detailed_Invoices": (format_detailed_invoices_logical(det_sorted), f"Detailed Invoices ({filter_title})")},
             "pay_t3", filter_sig,
         )
-        render_pay_html_table(format_detailed_invoices_logical(det_sorted.head(400)), height=tbl_h, status_cols=["Payment Bucket", "Aging Bucket"], days_cols=["Days Pending"])
+        render_pay_html_table(format_detailed_invoices_logical(det_sorted.head(400)), height=tbl_h, status_cols=["Payment Bucket", "ERP Status", "Aging Bucket"], days_cols=["Days Pending"])
 
     # ------------------------------------------------------------------
     # TAB 4: HINDI SPOKEN CALL NOTES & FULL EXCEL
