@@ -1744,6 +1744,147 @@ def render_pay_excel_box(col_w, label_short, file_name, builder_fn, cache_key, s
 
 
 # ==================================================================
+# SHARED LIVE DATA STORE (ADMIN UPLOADS -> INSTANTLY LIVE FOR ALL USERS)
+# ==================================================================
+LIVE_DATA_DIR = "_live_data"
+
+
+@st.cache_resource
+def get_shared_live_store():
+    """Singleton shared across ALL user sessions on the server for instant 0ms sync."""
+    return {
+        "nu_dly": None,
+        "nu_mcd": None,
+        "nu_updated": None,
+        "nu_source": None,
+        "nu_div30": (),
+        "pay_df": None,
+        "pay_raw_cnt": 0,
+        "pay_excl_cnt": 0,
+        "pay_updated": None,
+        "pay_source": None,
+    }
+
+
+def _publish_nu_live(dly_df, mcd_df, source_name="Uploaded ZIP", div30_tuple=()):
+    store = get_shared_live_store()
+    now_str = datetime.datetime.now().strftime("%d %b %Y, %I:%M %p")
+    store["nu_dly"] = dly_df
+    store["nu_mcd"] = mcd_df
+    store["nu_updated"] = now_str
+    store["nu_source"] = source_name
+    store["nu_div30"] = tuple(div30_tuple)
+    try:
+        os.makedirs(LIVE_DATA_DIR, exist_ok=True)
+        dly_df.to_csv(os.path.join(LIVE_DATA_DIR, "south_daily.csv.gz"), index=False, compression="gzip")
+        mcd_df.to_csv(os.path.join(LIVE_DATA_DIR, "south_mcd.csv.gz"), index=False, compression="gzip")
+    except Exception:
+        pass
+
+
+def _clear_nu_live():
+    store = get_shared_live_store()
+    store["nu_dly"] = None
+    store["nu_mcd"] = None
+    store["nu_updated"] = None
+    store["nu_source"] = None
+    store["nu_div30"] = ()
+    for fn in ("south_daily.csv.gz", "south_mcd.csv.gz"):
+        p = os.path.join(LIVE_DATA_DIR, fn)
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+
+
+def _get_live_nu_data(div30_override=None):
+    """Fast 3-tier lookup: (1) Shared RAM store -> (2) _live_data/ disk -> (3) Repo prebuilt .csv.gz."""
+    store = get_shared_live_store()
+    if store["nu_dly"] is not None and store["nu_mcd"] is not None:
+        return store["nu_dly"], store["nu_mcd"], store["nu_updated"], store["nu_source"]
+
+    live_d = os.path.join(LIVE_DATA_DIR, "south_daily.csv.gz")
+    live_m = os.path.join(LIVE_DATA_DIR, "south_mcd.csv.gz")
+    if os.path.exists(live_d) and os.path.exists(live_m):
+        try:
+            d_df = pd.read_csv(live_d, low_memory=False)
+            m_df = pd.read_csv(live_m, low_memory=False)
+            d_df, m_df = ensure_south_schema(d_df, m_df)
+            store["nu_dly"] = d_df
+            store["nu_mcd"] = m_df
+            store["nu_updated"] = "Live Published"
+            store["nu_source"] = "Admin Live Data"
+            return d_df, m_df, store["nu_updated"], store["nu_source"]
+        except Exception:
+            pass
+
+    if os.path.exists("south_daily.csv.gz") and os.path.exists("south_mcd.csv.gz"):
+        div_t = div30_override if div30_override is not None else store.get("nu_div30", ())
+        d_df, m_df = load_prebuilt_south_gz(tuple(div_t))
+        return d_df, m_df, "Pre-Loaded Repo", "Default Data"
+
+    return pd.DataFrame(), pd.DataFrame(), None, None
+
+
+def _publish_pay_live(df_pay, raw_cnt, excl_cnt, source_name="Uploaded Payment File"):
+    store = get_shared_live_store()
+    now_str = datetime.datetime.now().strftime("%d %b %Y, %I:%M %p")
+    store["pay_df"] = df_pay
+    store["pay_raw_cnt"] = int(raw_cnt)
+    store["pay_excl_cnt"] = int(excl_cnt)
+    store["pay_updated"] = now_str
+    store["pay_source"] = source_name
+    try:
+        os.makedirs(LIVE_DATA_DIR, exist_ok=True)
+        df_pay.to_csv(os.path.join(LIVE_DATA_DIR, "payment_data.csv.gz"), index=False, compression="gzip")
+    except Exception:
+        pass
+
+
+def _clear_pay_live():
+    store = get_shared_live_store()
+    store["pay_df"] = None
+    store["pay_raw_cnt"] = 0
+    store["pay_excl_cnt"] = 0
+    store["pay_updated"] = None
+    store["pay_source"] = None
+    p = os.path.join(LIVE_DATA_DIR, "payment_data.csv.gz")
+    if os.path.exists(p):
+        try:
+            os.remove(p)
+        except Exception:
+            pass
+
+
+def _get_live_pay_data():
+    """Fast 3-tier lookup: (1) Shared RAM store -> (2) _live_data/ disk -> (3) Repo prebuilt payment_data.csv.gz."""
+    store = get_shared_live_store()
+    if store["pay_df"] is not None and not store["pay_df"].empty:
+        return store["pay_df"], store["pay_raw_cnt"], store["pay_excl_cnt"], store["pay_updated"], store["pay_source"]
+
+    live_p = os.path.join(LIVE_DATA_DIR, "payment_data.csv.gz")
+    if os.path.exists(live_p):
+        try:
+            raw_df = pd.read_csv(live_p, low_memory=False)
+            p_df, rc, ec = prepare_payment_frame(raw_df)
+            store["pay_df"] = p_df
+            store["pay_raw_cnt"] = rc
+            store["pay_excl_cnt"] = ec
+            store["pay_updated"] = "Live Published"
+            store["pay_source"] = "Admin Live Data"
+            return p_df, rc, ec, store["pay_updated"], store["pay_source"]
+        except Exception:
+            pass
+
+    if os.path.exists("payment_data.csv.gz"):
+        p_df, rc, ec = load_prebuilt_payment()
+        return p_df, rc, ec, "Pre-Loaded Repo", "Default Data"
+
+    return pd.DataFrame(), 0, 0, None, None
+
+
+# ==================================================================
 # ROLE-BASED LOGIN GATE (admin / 5272 -> FULL + UPLOAD | user / 9211 -> VIEWER)
 # ==================================================================
 AUTH_USERS = {
@@ -1808,7 +1949,7 @@ _auth_user, _auth_role = render_login_gate()
 if "active_module" not in st.session_state:
     st.session_state["active_module"] = "NU"
 
-nav_c1, nav_c2, nav_c3, nav_c4 = st.columns([2.2, 1.65, 1.65, 0.85])
+nav_c1, nav_c2, nav_c3, nav_c4, nav_c5 = st.columns([2.0, 1.55, 1.45, 0.72, 0.78])
 _role_tag = "🔓 Admin" if _auth_role == "admin" else "👁️ User"
 nav_c1.markdown(
     f"<h3 style='margin:4px 0 0 0; color:#1B365D;'>Trackon Operations Hub "
@@ -1831,7 +1972,9 @@ if nav_c3.button(
 ):
     st.session_state["active_module"] = "PAY"
     st.rerun()
-if nav_c4.button("🚪 Logout", key="top_logout_btn", width="stretch"):
+if nav_c4.button("🔄 Sync", key="top_sync_btn", width="stretch", help="Sync latest live data"):
+    st.rerun()
+if nav_c5.button("🚪 Logout", key="top_logout_btn", width="stretch"):
     st.session_state.pop("_auth_user", None)
     st.session_state.pop("_auth_role", None)
     st.rerun()
@@ -1841,45 +1984,44 @@ active_module = st.session_state["active_module"]
 
 def render_network_utilization_module():
     # ------------------------------------------------------------------
-    # DATA LOADER (INSTANT PRE-LOADED FOR VIEWERS; UPLOAD ONLY FOR ADMIN)
+    # DATA LOADER (SHARED LIVE STORE — ADMIN UPLOADS ARE LIVE FOR ALL USERS!)
     # ------------------------------------------------------------------
     is_admin = render_admin_sidebar_gate()
-    has_prebuilt = os.path.exists("south_daily.csv.gz") and os.path.exists("south_mcd.csv.gz")
-    div30_tuple = ()
-    dly_s, mcd_s = pd.DataFrame(), pd.DataFrame()
+    store = get_shared_live_store()
 
     if is_admin:
         with st.sidebar:
             st.header("Network Util (Admin)")
-            opts = ["Pre-Loaded South Data (Instant)", "Upload New Monthly Util.zip"] if has_prebuilt else ["Upload New Monthly Util.zip"]
-            src_mode = st.radio("Data Source:", opts, index=0, key="nu_src_mode")
-            div30_input = st.text_input("30-Day Divisor Vehicles (optional):", value="", key="nu_div30")
+            div30_input = st.text_input("30-Day Divisor Vehicles (optional):", value=", ".join(store.get("nu_div30", ())), key="nu_div30")
             div30_tuple = tuple(sorted({x.strip().upper() for x in div30_input.split(",") if x.strip()}))
-            if src_mode == "Pre-Loaded South Data (Instant)":
-                dly_s, mcd_s = load_prebuilt_south_gz(div30_tuple)
-            else:
-                up_zip_sb = st.file_uploader("Upload Monthly Util.zip", type=["zip"], key="nu_zip_sb")
-                if up_zip_sb is not None:
-                    st.session_state["_nu_zip_bytes"] = up_zip_sb.getvalue()
-                if "_nu_zip_bytes" in st.session_state:
-                    dly_s, mcd_s = load_from_uploaded_zip(st.session_state["_nu_zip_bytes"], div30_tuple)
-                    if st.button("🗑️ Remove Uploaded ZIP", key="nu_rm_zip", width="stretch"):
-                        st.session_state.pop("_nu_zip_bytes", None)
-                        st.rerun()
+            up_zip_sb = st.file_uploader("Upload New Monthly Util.zip (Publishes Live for All Users)", type=["zip"], key="nu_zip_sb")
+            if up_zip_sb is not None:
+                _up_sig = (up_zip_sb.name, up_zip_sb.size, div30_tuple)
+                if st.session_state.get("_nu_last_pub_sig") != _up_sig:
+                    _d_new, _m_new = load_from_uploaded_zip(up_zip_sb.getvalue(), div30_tuple)
+                    _publish_nu_live(_d_new, _m_new, source_name=up_zip_sb.name, div30_tuple=div30_tuple)
+                    st.session_state["_nu_last_pub_sig"] = _up_sig
+                    st.rerun()
+            if store.get("nu_updated"):
+                st.success(f"✅ Live for All Users ({store['nu_updated']})")
+                if st.button("🗑️ Revert to Default Repo Data", key="nu_rm_zip", width="stretch"):
+                    _clear_nu_live()
+                    st.session_state.pop("_nu_last_pub_sig", None)
+                    st.rerun()
+            dly_s, mcd_s, _nu_upd, _nu_src = _get_live_nu_data(div30_override=div30_tuple)
     else:
-        if has_prebuilt:
-            dly_s, mcd_s = load_prebuilt_south_gz(div30_tuple)
+        dly_s, mcd_s, _nu_upd, _nu_src = _get_live_nu_data()
 
     if dly_s.empty and mcd_s.empty:
         if is_admin:
             st.subheader("Upload Network Utilization Data (Monthly Util.zip)")
-            up_zip_main = st.file_uploader("Drop Monthly Util.zip here to load South Zone Network Utilization:", type=["zip"], key="nu_zip_main")
+            up_zip_main = st.file_uploader("Drop Monthly Util.zip here — it will publish LIVE for all users:", type=["zip"], key="nu_zip_main")
             if up_zip_main is not None:
-                st.session_state["_nu_zip_bytes"] = up_zip_main.getvalue()
+                _d_new, _m_new = load_from_uploaded_zip(up_zip_main.getvalue(), ())
+                _publish_nu_live(_d_new, _m_new, source_name=up_zip_main.name, div30_tuple=())
                 st.rerun()
-            st.caption("Tip: Push south_daily.csv.gz & south_mcd.csv.gz to GitHub repo for 1-second auto-load for all viewers.")
         else:
-            st.info("Network Utilization data is currently being refreshed by Admin. Please check back shortly.")
+            st.info("Network Utilization data is currently being refreshed by Admin. Click **🔄 Sync** above once uploaded.")
         st.stop()
 
     # ------------------------------------------------------------------
@@ -2423,45 +2565,41 @@ def render_network_utilization_module():
 
 def render_payment_status_module():
     # ------------------------------------------------------------------
-    # DATA LOADER (INSTANT PRE-LOADED FOR VIEWERS; UPLOAD ONLY FOR ADMIN)
+    # DATA LOADER (SHARED LIVE STORE — ADMIN UPLOADS ARE LIVE FOR ALL USERS!)
     # ------------------------------------------------------------------
     is_admin = render_admin_sidebar_gate()
-    has_prebuilt = os.path.exists("payment_data.csv.gz")
-    df_pay_all, raw_tot_cnt, excl_cnt = pd.DataFrame(), 0, 0
+    store = get_shared_live_store()
 
     if is_admin:
         with st.sidebar:
             st.header("Payment Data (Admin)")
-            opts = ["Pre-Loaded Payment Data (Instant)", "Upload New Payment File (.zip / .xlsx)"] if has_prebuilt else ["Upload New Payment File (.zip / .xlsx)"]
-            src_mode = st.radio("Load From:", opts, index=0, key="pay_src_mode")
-            if src_mode == "Pre-Loaded Payment Data (Instant)":
-                df_pay_all, raw_tot_cnt, excl_cnt = load_prebuilt_payment()
-            else:
-                up_file_sb = st.file_uploader("Upload Payment file.zip or all_data.xlsx", type=["zip", "xlsx", "csv", "gz"], key="pay_up_sb")
-                if up_file_sb is not None:
-                    st.session_state["_pay_file_bytes"] = up_file_sb.getvalue()
-                    st.session_state["_pay_file_name"] = up_file_sb.name
-                if "_pay_file_bytes" in st.session_state:
-                    df_pay_all, raw_tot_cnt, excl_cnt = load_uploaded_payment(st.session_state["_pay_file_bytes"], st.session_state["_pay_file_name"])
-                    if st.button("🗑️ Remove Uploaded File", key="pay_rm_file", width="stretch"):
-                        st.session_state.pop("_pay_file_bytes", None)
-                        st.session_state.pop("_pay_file_name", None)
-                        st.rerun()
-    else:
-        if has_prebuilt:
-            df_pay_all, raw_tot_cnt, excl_cnt = load_prebuilt_payment()
+            up_file_sb = st.file_uploader("Upload Payment file.zip / all_data.xlsx (Publishes Live for All Users)", type=["zip", "xlsx", "csv", "gz"], key="pay_up_sb")
+            if up_file_sb is not None:
+                _p_sig = (up_file_sb.name, up_file_sb.size)
+                if st.session_state.get("_pay_last_pub_sig") != _p_sig:
+                    _p_df, _rc, _ec = load_uploaded_payment(up_file_sb.getvalue(), up_file_sb.name)
+                    _publish_pay_live(_p_df, _rc, _ec, source_name=up_file_sb.name)
+                    st.session_state["_pay_last_pub_sig"] = _p_sig
+                    st.rerun()
+            if store.get("pay_updated"):
+                st.success(f"✅ Live for All Users ({store['pay_updated']})")
+                if st.button("🗑️ Revert to Default Repo Data", key="pay_rm_file", width="stretch"):
+                    _clear_pay_live()
+                    st.session_state.pop("_pay_last_pub_sig", None)
+                    st.rerun()
+
+    df_pay_all, raw_tot_cnt, excl_cnt, _pay_upd, _pay_src = _get_live_pay_data()
 
     if df_pay_all.empty:
         if is_admin:
             st.subheader("Upload Payment Data (Payment file.zip or all_data.xlsx)")
-            up_file_main = st.file_uploader("Drop Payment file.zip or all_data.xlsx here to load Pending Payments Tracker:", type=["zip", "xlsx", "csv", "gz"], key="pay_up_main")
+            up_file_main = st.file_uploader("Drop Payment file.zip or all_data.xlsx here — it will publish LIVE for all users:", type=["zip", "xlsx", "csv", "gz"], key="pay_up_main")
             if up_file_main is not None:
-                st.session_state["_pay_file_bytes"] = up_file_main.getvalue()
-                st.session_state["_pay_file_name"] = up_file_main.name
+                _p_df, _rc, _ec = load_uploaded_payment(up_file_main.getvalue(), up_file_main.name)
+                _publish_pay_live(_p_df, _rc, _ec, source_name=up_file_main.name)
                 st.rerun()
-            st.caption("Tip: Push payment_data.csv.gz to GitHub repo for 1-second auto-load for all viewers.")
         else:
-            st.info("Payment Status data is currently being refreshed by Admin. Please check back shortly.")
+            st.info("Payment Status data is currently being refreshed by Admin. Click **🔄 Sync** above once uploaded.")
         st.stop()
 
     # ------------------------------------------------------------------
