@@ -198,10 +198,26 @@ def style_table(df, util_cols=None, cpk_cols=None, status_cols=None, saving_cols
             for c in cols:
                 if c in df.columns:
                     styler = styler.map(fn, subset=[c])
+
+    # Auto-format EVERY numeric column so pandas NEVER prints 24.000000 anywhere!
+    auto_fmt = {}
+    for col in df.columns:
+        if pd.api.types.is_numeric_dtype(df[col]) and not pd.api.types.is_bool_dtype(df[col]):
+            cl = str(col).lower()
+            if "util" in cl and "status" not in cl:
+                auto_fmt[col] = "{:.1f}%"
+            elif "cpk" in cl:
+                auto_fmt[col] = "₹{:.2f}"
+            elif any(k in cl for k in ("cost", "rate", "saving", "gap")):
+                auto_fmt[col] = "₹{:,.0f}"
+            else:
+                auto_fmt[col] = "{:,.0f}"
     if fmt_map:
-        valid_fmt = {k: v for k, v in fmt_map.items() if k in df.columns}
-        if valid_fmt:
-            styler = styler.format(valid_fmt, na_rep="-")
+        for k, v in fmt_map.items():
+            if k in df.columns:
+                auto_fmt[k] = v
+    if auto_fmt:
+        styler = styler.format(auto_fmt, na_rep="-")
     return styler
 
 
@@ -253,8 +269,6 @@ def _write_styled_sheet_2013(writer, df_in, sheet_name, title_txt):
                     ws.write_number(ri, ci, fv, f_cpk)
                 elif any(k in c_low for k in ("cost", "rate", "saving", "gap")):
                     ws.write_number(ri, ci, fv, f_inr)
-                elif "mt" in c_low:
-                    ws.write_number(ri, ci, fv, f_dec)
                 else:
                     ws.write_number(ri, ci, fv, f_int)
             else:
@@ -287,7 +301,25 @@ def _write_styled_sheet_2013(writer, df_in, sheet_name, title_txt):
 
 
 
-def build_filter_meta(sel_period, sel_ro, sel_branch, sel_lh, sel_model, q_search):
+
+def disp_uni(df):
+    """Clean display column names (all weights & capacities clearly in kg)."""
+    if df is None or df.empty:
+        return df
+    return df.rename(columns={
+        "VendorBranch": "Route Pair / Branch",
+        "Cap": "Cap (kg)",
+        "Total_Wt": "Total Wt (kg)",
+        "Total_Cap": "Total Cap (kg)",
+        "Units": "Days / Trips",
+        "MCD_Wt": "MCD Wt (kg)",
+        "OFD_Wt": "OFD Wt (kg)",
+        "Pickup_Wt": "PickUp Wt (kg)",
+        "Coloader_Wt": "Co-Load Wt (kg)",
+    })
+
+
+def build_filter_meta(sel_period, sel_ro, sel_branch, sel_lh, sel_route_pair, sel_model, q_search):
     parts_lbl = [sel_period]
     parts_tag = ["P1" if "Oct" in sel_period else ("P2" if "Nov" in sel_period else "2M")]
     if sel_ro != "ALL SOUTH":
@@ -302,6 +334,10 @@ def build_filter_meta(sel_period, sel_ro, sel_branch, sel_lh, sel_model, q_searc
     if sel_lh != "ALL":
         parts_lbl.append(f"LH: {sel_lh}")
         parts_tag.append(sel_lh)
+    if sel_route_pair != "ALL ROUTES":
+        rp_short = re.sub(r"[^A-Za-z0-9-]+", "_", sel_route_pair).strip("_")[:22]
+        parts_lbl.append(f"Route: {sel_route_pair}")
+        parts_tag.append(rp_short)
     if sel_model != "ALL MODELS":
         m_short = re.sub(r"[^A-Za-z0-9]+", "_", sel_model).strip("_")[:18]
         parts_lbl.append(f"Model: {sel_model}")
@@ -465,7 +501,7 @@ def process_south_datasets(dly_list, det_list, rl_list, div30_vehicles=None):
 
 
 
-CACHE_SCHEMA_VER = "v6_vp_audited"
+CACHE_SCHEMA_VER = "v8_clean_int_kgs"
 
 
 def ensure_south_schema(dly_s, mcd_s):
@@ -646,6 +682,9 @@ def build_unified_vehicle_table(dly_sub, mcd_sub, _v=CACHE_SCHEMA_VER):
     df_all = pd.concat(parts, ignore_index=True)
     df_all["Util_Pct"] = np.where(df_all["Total_Cap"] > 0, (df_all["Total_Wt"] / df_all["Total_Cap"] * 100.0).round(1), 0.0)
     df_all["CPK"] = np.where(df_all["Total_Wt"] > 0, (df_all["Total_Cost"] / df_all["Total_Wt"]).round(2), 0.0)
+    for ic in ["Cap", "Rate", "Units", "Total_Wt", "Total_Cap", "Total_Cost", "MCD_Wt", "OFD_Wt", "Pickup_Wt", "Coloader_Wt"]:
+        if ic in df_all.columns:
+            df_all[ic] = pd.to_numeric(df_all[ic], errors="coerce").fillna(0).round(0).astype(int)
     df_all["Status"] = np.where(
         df_all["Util_Pct"] < 35.0, "CRITICAL (<35%)",
         np.where(df_all["Util_Pct"] < 60.0, "LOW (<60%)",
@@ -653,8 +692,8 @@ def build_unified_vehicle_table(dly_sub, mcd_sub, _v=CACHE_SCHEMA_VER):
     )
     df_all = df_all.sort_values(["Util_Pct", "Total_Cost"], ascending=[True, False]).reset_index(drop=True)
     cols = [
-        "VehicleNo", "Status", "Util_Pct", "CPK", "Total_Cost", "Rate", "Vendor", "Cap", "Total_Wt", "Total_Cap", "Units",
-        "Mode", "LH_Group", "Primary_Type", "VehicleModel", "VendorRO", "VendorBranch", "ContractType",
+        "VehicleNo", "VendorBranch", "Status", "Util_Pct", "CPK", "Total_Cost", "Rate", "Vendor", "Cap", "Total_Wt", "Total_Cap", "Units",
+        "Mode", "LH_Group", "Primary_Type", "VehicleModel", "VendorRO", "ContractType",
         "MCD_Wt", "OFD_Wt", "Pickup_Wt", "Coloader_Wt",
     ]
     return df_all[cols]
@@ -716,6 +755,8 @@ def build_tripwise_pair_table(mcd_sub, _v=CACHE_SCHEMA_VER):
     g["CPK"] = np.where(g["Carried_Wt"] > 0, (g["Total_Cost"] / g["Carried_Wt"]).round(2), 0.0)
     g["Per_Trip_Cost"] = np.where(g["Trips"] > 0, (g["Total_Cost"] / g["Trips"]).round(0), 0.0)
     g["Status"] = np.where(g["Util_Pct"] < 60.0, "FAIL (<60%)", np.where(g["Util_Pct"] >= 80.0, "GOOD (>=80%)", "WATCH (60-80%)"))
+    for ic in ["Cap_Int", "Trips", "Carried_Wt", "Total_Cap", "Total_Cost", "Per_Trip_Cost"]:
+        g[ic] = pd.to_numeric(g[ic], errors="coerce").fillna(0).round(0).astype(int)
     g = g.sort_values(["Util_Pct", "Total_Cost"], ascending=[True, False]).reset_index(drop=True)
     col_order = ["Route_Pair", "Direction", "Status", "Util_Pct", "CPK", "Per_Trip_Cost", "Total_Cost", "Cap_Int", "Trips", "Carried_Wt", "Total_Cap", "Final_Type", "Origin_RO", "Dest_RO", "Vendors"]
     return g[col_order]
@@ -816,7 +857,7 @@ tbl_h = 620 if full_screen else 400
 # ------------------------------------------------------------------
 # TOP CASCADING FILTER BAR (PERIOD, RO, BRANCH, LH WISE, VEHICLE MODEL, SEARCH)
 # ------------------------------------------------------------------
-f_c1, f_c2, f_c3, f_c4, f_c5, f_c6 = st.columns([1.3, 1.0, 1.35, 1.05, 1.2, 1.1])
+f_c1, f_c2, f_c3, f_c4, f_c5, f_c6, f_c7 = st.columns([1.25, 0.85, 1.2, 0.9, 1.15, 1.1, 1.0])
 periods = ["Both Months (Combined)"] + sorted(set(dly_s["Period"].dropna().unique()) | set(mcd_s["Period"].dropna().unique()))
 sel_period = f_c1.selectbox("Period", periods, index=len(periods) - 1)
 sel_ro = f_c2.selectbox("RO", ["ALL SOUTH"] + SOUTH_ROS, index=0)
@@ -827,11 +868,26 @@ sel_branch = f_c3.selectbox("Branch", br_opts, index=0)
 
 sel_lh = f_c4.selectbox("LH Wise", ["ALL", "National", "Zonal", "Regional", "Feeder"], index=0, help="Feeder includes Feeder, CO-LOADER, OFD, and PickUp")
 
+# Cascading Route Pair filter from MCD / Route Lookup (includes BWNDLH-CHIH, BLRSH-DELAP, BWNDLH-HYDH, Zonal & Regional routes!)
+_tmp_rp = mcd_s.copy()
+if not _tmp_rp.empty:
+    if sel_period != "Both Months (Combined)":
+        _tmp_rp = _tmp_rp[_tmp_rp["Period"] == sel_period]
+    if sel_ro != "ALL SOUTH":
+        _tmp_rp = _tmp_rp[(_tmp_rp["Origin_RO"] == sel_ro) | (_tmp_rp["Dest_RO"] == sel_ro) | (_tmp_rp["VendorRO"] == sel_ro)]
+    if sel_lh != "ALL":
+        _tmp_rp = _tmp_rp[_tmp_rp["LH_Group"] == sel_lh]
+    if sel_branch != "ALL BRANCHES":
+        _bc = sel_branch.split("-")[0].strip()
+        _tmp_rp = _tmp_rp[(_tmp_rp["Origin"] == _bc) | (_tmp_rp["Dest"] == _bc) | (_tmp_rp["VendorBranch"] == sel_branch)]
+rp_opts = ["ALL ROUTES"] + (sorted(_tmp_rp["Route_Pair"].dropna().unique().tolist()) if not _tmp_rp.empty else [])
+sel_route_pair = f_c5.selectbox("Route Pair", rp_opts, index=0, help="Trip-wise Route Pairs (e.g. BWNDLH-CHIH, BLRSH-DELAP, BWNDLH-HYDH)")
+
 _tmp_m = _tmp_b if (sel_branch == "ALL BRANCHES" or _tmp_b.empty) else _tmp_b[_tmp_b["VendorBranch"] == sel_branch]
 mod_opts = ["ALL MODELS"] + (sorted(_tmp_m["VehicleModel"].dropna().unique().tolist()) if not _tmp_m.empty else [])
-sel_model = f_c5.selectbox("Vehicle Type / Model", mod_opts, index=0)
+sel_model = f_c6.selectbox("Vehicle Model", mod_opts, index=0)
 
-q_search = f_c6.text_input("Search", placeholder="Vehicle / Vendor / Route").strip().upper()
+q_search = f_c7.text_input("Search", placeholder="Veh / Vendor / Route").strip().upper()
 
 # Apply Filters cleanly to BOTH dly_f AND mcd_f (100% empty-safe)
 dly_f = dly_s.copy()
@@ -849,6 +905,10 @@ if sel_branch != "ALL BRANCHES":
 if sel_lh != "ALL":
     if not dly_f.empty: dly_f = dly_f[dly_f["LH_Group"] == sel_lh]
     if not mcd_f.empty: mcd_f = mcd_f[mcd_f["LH_Group"] == sel_lh]
+if sel_route_pair != "ALL ROUTES":
+    if not mcd_f.empty: mcd_f = mcd_f[mcd_f["Route_Pair"] == sel_route_pair]
+    kept_rp_v = set(mcd_f["VehicleNo"].unique()) if not mcd_f.empty else set()
+    if not dly_f.empty: dly_f = dly_f[dly_f["VehicleNo"].isin(kept_rp_v)]
 if sel_model != "ALL MODELS":
     if not dly_f.empty: dly_f = dly_f[dly_f["VehicleModel"] == sel_model]
     kept_v = set(dly_f["VehicleNo"].unique()) if not dly_f.empty else set()
@@ -883,8 +943,8 @@ k4.metric("Overall Util %", f"{h_util:.1f}%")
 k5.metric("Overall CPK", f"₹{h_cpk:.2f}/kg")
 k6.metric("Rate Gap Saving", f"₹{sav_tot/1e5:.2f} L/mo")
 
-filter_title, filter_tag = build_filter_meta(sel_period, sel_ro, sel_branch, sel_lh, sel_model, q_search)
-filter_sig = (sel_period, sel_ro, sel_branch, sel_lh, sel_model, q_search)
+filter_title, filter_tag = build_filter_meta(sel_period, sel_ro, sel_branch, sel_lh, sel_route_pair, sel_model, q_search)
+filter_sig = (sel_period, sel_ro, sel_branch, sel_lh, sel_route_pair, sel_model, q_search)
 
 # Build Summary Tables once (100% synced with active filters!)
 if not uni_df.empty:
@@ -907,7 +967,10 @@ if not uni_df.empty:
         ov_ro["Rate_Gap_Saving"] = ov_ro["Rate_Gap_Saving"].fillna(0).astype(int)
     else:
         ov_ro["Rate_Gap_Saving"] = 0
-    ov_ro = ov_ro[["VendorRO", "Util_Pct", "CPK", "Critical_35", "Low_60", "High_CPK_5", "Good_80", "Total_Vehs", "Total_Cost", "Rate_Gap_Saving"]].sort_values("Util_Pct").reset_index(drop=True)
+    ov_ro["Total_Wt (kg)"] = ov_ro["Total_Wt"].round(0).astype(int)
+    ov_ro["Total_Cap (kg)"] = ov_ro["Total_Cap"].round(0).astype(int)
+    ov_ro["Total_Cost"] = ov_ro["Total_Cost"].round(0).astype(int)
+    ov_ro = ov_ro[["VendorRO", "Util_Pct", "CPK", "Critical_35", "Low_60", "High_CPK_5", "Good_80", "Total_Vehs", "Total_Wt (kg)", "Total_Cap (kg)", "Total_Cost", "Rate_Gap_Saving"]].sort_values("Util_Pct").reset_index(drop=True)
 
     ov_lh = uni_df.groupby("LH_Group").agg(
         Total_Vehs=("VehicleNo", "nunique"),
@@ -920,7 +983,10 @@ if not uni_df.empty:
     ).reset_index()
     ov_lh["Util_Pct"] = np.where(ov_lh["Total_Cap"] > 0, (ov_lh["Total_Wt"] / ov_lh["Total_Cap"] * 100.0).round(1), 0.0)
     ov_lh["CPK"] = np.where(ov_lh["Total_Wt"] > 0, (ov_lh["Total_Cost"] / ov_lh["Total_Wt"]).round(2), 0.0)
-    ov_lh = ov_lh[["LH_Group", "Util_Pct", "CPK", "Critical_35", "Low_60", "High_CPK_5", "Total_Vehs", "Total_Cost"]].sort_values("Util_Pct").reset_index(drop=True)
+    ov_lh["Total_Wt (kg)"] = ov_lh["Total_Wt"].round(0).astype(int)
+    ov_lh["Total_Cap (kg)"] = ov_lh["Total_Cap"].round(0).astype(int)
+    ov_lh["Total_Cost"] = ov_lh["Total_Cost"].round(0).astype(int)
+    ov_lh = ov_lh[["LH_Group", "Util_Pct", "CPK", "Critical_35", "Low_60", "High_CPK_5", "Total_Vehs", "Total_Wt (kg)", "Total_Cap (kg)", "Total_Cost"]].sort_values("Util_Pct").reset_index(drop=True)
 
     mod_piv = uni_df.pivot_table(index="VehicleModel", columns="VendorRO", values="VehicleNo", aggfunc="nunique", fill_value=0)
     ro_cols_present = [c for c in SOUTH_ROS if c in mod_piv.columns]
@@ -935,7 +1001,8 @@ if not uni_df.empty:
     mod_piv["Fail_Vehs"] = mu["Fail_Vehs"].astype(int)
     mod_piv["Total_Vehicles"] = mu["Total_Vehicles"].astype(int)
     mod_piv["Unique_Vendors"] = mu["Unique_Vendors"].astype(int)
-    mod_piv = mod_piv.reset_index()[["VehicleModel", "Util_Pct", "CPK", "Fail_Vehs", "Total_Vehicles", "Unique_Vendors"] + ro_cols_present]
+    mod_piv["Total_Wt (kg)"] = mu["W"].round(0).astype(int)
+    mod_piv = mod_piv.reset_index()[["VehicleModel", "Util_Pct", "CPK", "Fail_Vehs", "Total_Vehicles", "Unique_Vendors", "Total_Wt (kg)"] + ro_cols_present]
     mod_piv = mod_piv.sort_values(["Fail_Vehs", "Util_Pct"], ascending=[False, True]).reset_index(drop=True)
 else:
     ov_ro = pd.DataFrame()
@@ -948,9 +1015,9 @@ if st.session_state.get("_cached_full_sig") != filter_sig:
         "0_RO_Health_Summary": (ov_ro, f"RO Health Summary ({filter_title})"),
         "0B_LH_Summary": (ov_lh, f"LH-Wise Summary ({filter_title})"),
         "1_Model_Summary": (mod_piv, f"Vehicle Model Summary ({filter_title})"),
-        "2_All_Vehicles": (uni_df, f"All Filtered Vehicles ({filter_title})"),
+        "2_All_Vehicles": (disp_uni(uni_df), f"All Filtered Vehicles ({filter_title})"),
         "3_Rate_Gaps": (rdb_df, f"Same-Branch Rate Gaps ({filter_title})"),
-        "4_Tripwise_LH": (tw_df, f"Trip-wise Linehaul ({filter_title})"),
+        "4_Tripwise_LH": (tw_df.rename(columns={"Cap_Int": "Cap (kg)", "Carried_Wt": "Carried Wt (kg)", "Total_Cap": "Total Cap (kg)"}), f"Trip-wise Linehaul ({filter_title})"),
         "5_Missing_Contracts": (handoff_df, f"Missing ERP Contracts ({filter_title})"),
     })
     st.session_state["_cached_full_sig"] = filter_sig
@@ -1013,10 +1080,10 @@ with tab0:
         st.markdown("---")
         st.subheader("Top 5 Immediate Action Vehicles (Critical <35% & Highest Cost)")
         top5_crit = uni_df[uni_df["Util_Pct"] < 35.0].sort_values("Total_Cost", ascending=False).head(5)[
-            ["VehicleNo", "VendorRO", "VendorBranch", "LH_Group", "Util_Pct", "CPK", "Total_Cost", "Rate", "Cap", "VehicleModel"]
+            ["VehicleNo", "VendorBranch", "VendorRO", "LH_Group", "Util_Pct", "CPK", "Total_Cost", "Rate", "Cap", "VehicleModel"]
         ]
         if not top5_crit.empty:
-            st.dataframe(style_table(top5_crit, util_cols=["Util_Pct"], cpk_cols=["CPK"], fmt_map={"Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Cost": "₹{:,.0f}", "Rate": "₹{:,.0f}"}), width="stretch", hide_index=True)
+            st.dataframe(style_table(disp_uni(top5_crit), util_cols=["Util_Pct"], cpk_cols=["CPK"], fmt_map={"Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Cost": "₹{:,.0f}", "Rate": "₹{:,.0f}"}), width="stretch", hide_index=True)
         else:
             st.success("Zero Critical (<35%) vehicles in active filter!")
 
@@ -1028,7 +1095,7 @@ with tab1:
         st.info("No records match the active filters.")
     else:
         t1_h1, t1_h2 = st.columns([4.5, 1.5])
-        t1_h1.subheader("Vehicle Model-wise Summary (Includes National/Zonal & Day-wise)")
+        t1_h1.subheader("Vehicle Model-wise Summary (Click row to see Route Pair / Branch & Vehicles)")
         t1_h2.download_button(
             "Download Tab 1 Excel (.xlsx)",
             data=make_single_module_excel({"Model_Summary": (mod_piv, f"Vehicle Model Summary ({filter_title})")}),
@@ -1040,7 +1107,19 @@ with tab1:
         if ev_mod and ev_mod.selection.rows and ev_mod.selection.rows[0] < len(mod_piv):
             picked_mod = mod_piv.iloc[ev_mod.selection.rows[0]]["VehicleModel"]
             st.info(f"Vehicles under Model: {picked_mod}")
-            st.dataframe(uni_df[uni_df["VehicleModel"] == picked_mod], width="stretch", hide_index=True, height=340)
+            sub_mod = disp_uni(uni_df[uni_df["VehicleModel"] == picked_mod].reset_index(drop=True))
+            st_sub_mod = style_table(
+                sub_mod, util_cols=["Util_Pct"], cpk_cols=["CPK"], status_cols=["Status"],
+                fmt_map={"Rate": "₹{:,.0f}", "Total_Cost": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Wt": "{:,.0f}", "Total_Cap": "{:,.0f}"},
+            )
+            st.dataframe(st_sub_mod, width="stretch", hide_index=True, height=360)
+            st.download_button(
+                f"Download {picked_mod} Vehicles (.xlsx)",
+                data=make_single_module_excel({"Model_Vehicles": (sub_mod, f"{picked_mod} ({filter_title})")}),
+                file_name=f"Model_{re.sub(r'[^A-Za-z0-9]+', '_', picked_mod).strip('_')[:20]}_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="dl_t1_mod_dd",
+            )
 
 # ------------------------------------------------------------------
 # TAB 2: LOW UTIL & HIGH CPK (ZERO KEYERROR + INCLUDES NATIONAL/ZONAL!)
@@ -1062,7 +1141,7 @@ with tab2:
     t2_tag = filter_tag + (f"_{status_pick.split()[0]}" if status_pick != "ALL" else "") + ("_HighCPK" if cpk_only else "")
     f3.download_button(
         "Download Tab 2 Excel (.xlsx)",
-        data=make_single_module_excel({"Vehicles_Util_CPK": (vd_show, f"Vehicle Utilization & CPK ({filter_title}{t2_extra})")}),
+        data=make_single_module_excel({"Vehicles_Util_CPK": (disp_uni(vd_show), f"Vehicle Utilization & CPK ({filter_title}{t2_extra})")}),
         file_name=f"Tab2_Vehicles_{t2_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch",
     )
@@ -1070,7 +1149,7 @@ with tab2:
         st.info("No vehicles match this Status / CPK filter.")
     else:
         st_vd = style_table(
-            vd_show, util_cols=["Util_Pct"], cpk_cols=["CPK"], status_cols=["Status"],
+            disp_uni(vd_show), util_cols=["Util_Pct"], cpk_cols=["CPK"], status_cols=["Status"],
             fmt_map={"Rate": "₹{:,.0f}", "Total_Cost": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Wt": "{:,.0f}", "Total_Cap": "{:,.0f}"},
         )
         ev_vd = st.dataframe(st_vd, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
@@ -1079,10 +1158,11 @@ with tab2:
             picked_v = row_v["VehicleNo"]
             st.info(f"Raw History — {picked_v} ({row_v['Mode']})")
             if row_v["Mode"] == "Trip-wise":
-                raw_v = mcd_f[mcd_f["VehicleNo"] == picked_v][["Period", "Date", "Route_Pair", "Direction", "Trip_Util_Pct", "Trip_CPK", "Cost", "Wt", "Cap", "VendorName", "RefNumber"]]
+                raw_v = mcd_f[mcd_f["VehicleNo"] == picked_v][["Period", "Date", "Route_Pair", "Direction", "Trip_Util_Pct", "Trip_CPK", "Cost", "Wt", "Cap", "VendorName", "RefNumber"]].rename(columns={"Wt": "Wt (kg)", "Cap": "Cap (kg)"})
+                st.dataframe(style_table(raw_v, util_cols=["Trip_Util_Pct"], cpk_cols=["Trip_CPK"]), width="stretch", hide_index=True, height=340)
             else:
-                raw_v = dly_f[dly_f["VehicleNo"] == picked_v][["Period", "Date", "Day_Util_Pct", "Day_CPK", "Calc_Cost", "TotalWt", "VehicleCapacity", "MCDWt", "OFDWt", "PickupWt", "ColoaderWt", "Primary_Type", "VendorBranch"]]
-            st.dataframe(raw_v, width="stretch", hide_index=True, height=340)
+                raw_v = dly_f[dly_f["VehicleNo"] == picked_v][["Period", "Date", "Day_Util_Pct", "Day_CPK", "Calc_Cost", "TotalWt", "VehicleCapacity", "MCDWt", "OFDWt", "PickupWt", "ColoaderWt", "Primary_Type", "VendorBranch"]].rename(columns={"TotalWt": "Total Wt (kg)", "VehicleCapacity": "Cap (kg)", "MCDWt": "MCD Wt (kg)", "OFDWt": "OFD Wt (kg)", "PickupWt": "PickUp Wt (kg)", "ColoaderWt": "Co-Load Wt (kg)"})
+                st.dataframe(style_table(raw_v, util_cols=["Day_Util_Pct"], cpk_cols=["Day_CPK"]), width="stretch", hide_index=True, height=340)
 
 # ------------------------------------------------------------------
 # TAB 3: SAME-BRANCH RATE GAPS
@@ -1128,14 +1208,15 @@ with tab4:
     if tw_df.empty:
         st.info("No trip-wise linehaul records in active filter.")
     else:
-        t4_h2.download_button("Download Tab 4 Excel (.xlsx)", data=make_single_module_excel({"Tripwise_Linehaul": (tw_df, f"Trip-wise Linehaul ({filter_title})")}), file_name=f"Tab4_Linehaul_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
-        st_tw = style_table(tw_df, util_cols=["Util_Pct"], cpk_cols=["CPK"], status_cols=["Status"], fmt_map={"Total_Cost": "₹{:,.0f}", "Per_Trip_Cost": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Carried_Wt": "{:,.0f}", "Total_Cap": "{:,.0f}"})
+        tw_disp = tw_df.rename(columns={"Cap_Int": "Cap (kg)", "Carried_Wt": "Carried Wt (kg)", "Total_Cap": "Total Cap (kg)"})
+        t4_h2.download_button("Download Tab 4 Excel (.xlsx)", data=make_single_module_excel({"Tripwise_Linehaul": (tw_disp, f"Trip-wise Linehaul ({filter_title})")}), file_name=f"Tab4_Linehaul_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
+        st_tw = style_table(tw_disp, util_cols=["Util_Pct"], cpk_cols=["CPK"], status_cols=["Status"])
         ev_tw = st.dataframe(st_tw, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
         if ev_tw and ev_tw.selection.rows and ev_tw.selection.rows[0] < len(tw_df):
             r_tw = tw_df.iloc[ev_tw.selection.rows[0]]
-            st.info(f"Raw MCD Trips — {r_tw['Direction']} ({r_tw['Cap_Int']} kg)")
-            sub_tw = mcd_f[(mcd_f["Direction"] == r_tw["Direction"]) & (mcd_f["Cap"].round(0).astype(int) == r_tw["Cap_Int"]) & (mcd_f["Final_Type"] == r_tw["Final_Type"])][["Period", "Date", "VehicleNo", "Trip_Util_Pct", "Trip_CPK", "Cost", "Wt", "Cap", "Final_Route", "VendorName", "ContractType", "RefNumber"]]
-            st.dataframe(sub_tw, width="stretch", hide_index=True, height=340)
+            st.info(f"Raw MCD Trips — {r_tw['Direction']} ({int(r_tw['Cap_Int'])} kg)")
+            sub_tw = mcd_f[(mcd_f["Direction"] == r_tw["Direction"]) & (mcd_f["Cap"].round(0).astype(int) == r_tw["Cap_Int"]) & (mcd_f["Final_Type"] == r_tw["Final_Type"])][["Period", "Date", "VehicleNo", "Trip_Util_Pct", "Trip_CPK", "Cost", "Wt", "Cap", "Final_Route", "VendorName", "ContractType", "RefNumber"]].rename(columns={"Wt": "Wt (kg)", "Cap": "Cap (kg)"})
+            st.dataframe(style_table(sub_tw, util_cols=["Trip_Util_Pct"], cpk_cols=["Trip_CPK"]), width="stretch", hide_index=True, height=340)
 
 # ------------------------------------------------------------------
 # TAB 5: MISSING ERP CONTRACTS
@@ -1148,7 +1229,8 @@ with tab5:
     else:
         t5_h2.download_button("Download Tab 5 Excel (.xlsx)", data=make_single_module_excel({"Missing_Contracts": (handoff_df, f"Missing ERP Contracts ({filter_title})")}), file_name=f"Tab5_Missing_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
         st.warning(f"{handoff_df['VehicleNo'].nunique()} vehicle(s) across {len(handoff_df)} day(s) have blank ContractType, Capacity, or Rate in ERP.")
-        st.dataframe(handoff_df, width="stretch", hide_index=True, height=tbl_h)
+        h_disp = handoff_df.rename(columns={"TotalWt": "Total Wt (kg)", "VehicleCapacity": "Cap (kg)"})
+        st.dataframe(style_table(h_disp), width="stretch", hide_index=True, height=tbl_h)
 
 # ------------------------------------------------------------------
 # TAB 6: HINDI SPOKEN CALL NOTES & FULL EXCEL
