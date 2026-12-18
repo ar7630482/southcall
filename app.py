@@ -36,7 +36,7 @@ st.markdown(
         border-right: 1px solid #E2E8F0 !important;
     }
     .block-container {
-        padding-top: 1.0rem !important;
+        padding-top: 3.6rem !important;
         padding-bottom: 1.5rem !important;
         max-width: 98% !important;
     }
@@ -1518,16 +1518,29 @@ def render_pay_excel_box(col_w, label_short, file_name, builder_fn, cache_key, s
 # ==================================================================
 # MODULE ROUTER (1-CLICK SWITCH: NETWORK UTILIZATION <-> PAYMENT STATUS)
 # ==================================================================
-nav_c1, nav_c2 = st.columns([3.2, 2.8])
-nav_c1.markdown("### Trackon Operations Command Hub")
-active_module = nav_c2.radio(
-    "Select Module:",
-    ["🚚 Network Utilization & CPK", "💳 Payment Status"],
-    horizontal=True,
-    label_visibility="collapsed",
-    key="main_module_switcher",
-)
-st.markdown("---")
+if "active_module" not in st.session_state:
+    st.session_state["active_module"] = "NU"
+
+nav_c1, nav_c2, nav_c3 = st.columns([2.4, 1.8, 1.8])
+nav_c1.markdown("<h3 style='margin:4px 0 0 0; color:#1B365D;'>Trackon Operations Command Hub</h3>", unsafe_allow_html=True)
+if nav_c2.button(
+    "🚚 Network Utilization & CPK",
+    type="primary" if st.session_state["active_module"] == "NU" else "secondary",
+    width="stretch",
+    key="nav_btn_nu",
+):
+    st.session_state["active_module"] = "NU"
+    st.rerun()
+if nav_c3.button(
+    "💳 Payment Status",
+    type="primary" if st.session_state["active_module"] == "PAY" else "secondary",
+    width="stretch",
+    key="nav_btn_pay",
+):
+    st.session_state["active_module"] = "PAY"
+    st.rerun()
+st.markdown("<hr style='margin:6px 0 12px 0; border-color:#CBD5E1;'>", unsafe_allow_html=True)
+active_module = st.session_state["active_module"]
 
 
 def render_network_utilization_module():
@@ -1535,26 +1548,33 @@ def render_network_utilization_module():
     # SIDEBAR (OPTIONAL NEW ZIP UPLOAD / 30-DAY OVERRIDE)
     # ------------------------------------------------------------------
     with st.sidebar:
-        st.header("Data Settings")
+        st.header("Network Util Settings")
         has_prebuilt = os.path.exists("south_daily.csv.gz") and os.path.exists("south_mcd.csv.gz")
         opts = ["Pre-Loaded South Data (Instant)", "Upload New Monthly Util.zip"] if has_prebuilt else ["Upload New Monthly Util.zip"]
-        src_mode = st.radio("Data Source:", opts, index=0)
-        div30_input = st.text_input("30-Day Divisor Vehicles (optional):", value="")
+        src_mode = st.radio("Data Source:", opts, index=0, key="nu_src_mode")
+        div30_input = st.text_input("30-Day Divisor Vehicles (optional):", value="", key="nu_div30")
         div30_tuple = tuple(sorted({x.strip().upper() for x in div30_input.split(",") if x.strip()}))
 
         dly_s, mcd_s = pd.DataFrame(), pd.DataFrame()
         if src_mode == "Pre-Loaded South Data (Instant)":
             dly_s, mcd_s = load_prebuilt_south_gz(div30_tuple)
         else:
-            up_zip = st.file_uploader("Upload Monthly Util.zip", type=["zip"])
-            if up_zip is not None:
-                dly_s, mcd_s = load_from_uploaded_zip(up_zip.getvalue(), div30_tuple)
-
-    dly_s, mcd_s = ensure_south_schema(dly_s, mcd_s)
+            up_zip_sb = st.file_uploader("Upload Monthly Util.zip", type=["zip"], key="nu_zip_sb")
+            if up_zip_sb is not None:
+                st.session_state["_nu_zip_bytes"] = up_zip_sb.getvalue()
+            if "_nu_zip_bytes" in st.session_state:
+                dly_s, mcd_s = load_from_uploaded_zip(st.session_state["_nu_zip_bytes"], div30_tuple)
 
     if dly_s.empty and mcd_s.empty:
-        st.info("Upload Monthly Util.zip from the left sidebar to load data.")
+        st.subheader("Upload Network Utilization Data (Monthly Util.zip)")
+        up_zip_main = st.file_uploader("Drop Monthly Util.zip here to load South Zone Network Utilization:", type=["zip"], key="nu_zip_main")
+        if up_zip_main is not None:
+            st.session_state["_nu_zip_bytes"] = up_zip_main.getvalue()
+            st.rerun()
+        st.caption("Tip: Upload south_daily.csv.gz & south_mcd.csv.gz to your GitHub repo once for 1-second auto-load.")
         st.stop()
+
+    dly_s, mcd_s = ensure_south_schema(dly_s, mcd_s)
 
     # ------------------------------------------------------------------
     # HEADER + FULL SCREEN TOGGLE
@@ -2012,18 +2032,27 @@ def render_payment_status_module():
         st.header("Payment Data Source")
         has_prebuilt = os.path.exists("payment_data.csv.gz")
         opts = ["Pre-Loaded Payment Data (Instant)", "Upload New Payment File (.zip / .xlsx)"] if has_prebuilt else ["Upload New Payment File (.zip / .xlsx)"]
-        src_mode = st.radio("Load From:", opts, index=0)
+        src_mode = st.radio("Load From:", opts, index=0, key="pay_src_mode")
 
         df_pay_all, raw_tot_cnt, excl_cnt = pd.DataFrame(), 0, 0
         if src_mode == "Pre-Loaded Payment Data (Instant)":
             df_pay_all, raw_tot_cnt, excl_cnt = load_prebuilt_payment()
         else:
-            up_file = st.file_uploader("Upload Payment file.zip or all_data.xlsx", type=["zip", "xlsx", "csv", "gz"])
-            if up_file is not None:
-                df_pay_all, raw_tot_cnt, excl_cnt = load_uploaded_payment(up_file.getvalue(), up_file.name)
+            up_file_sb = st.file_uploader("Upload Payment file.zip or all_data.xlsx", type=["zip", "xlsx", "csv", "gz"], key="pay_up_sb")
+            if up_file_sb is not None:
+                st.session_state["_pay_file_bytes"] = up_file_sb.getvalue()
+                st.session_state["_pay_file_name"] = up_file_sb.name
+            if "_pay_file_bytes" in st.session_state:
+                df_pay_all, raw_tot_cnt, excl_cnt = load_uploaded_payment(st.session_state["_pay_file_bytes"], st.session_state["_pay_file_name"])
 
     if df_pay_all.empty:
-        st.info("Upload Payment file.zip or all_data.xlsx from the left sidebar to begin.")
+        st.subheader("Upload Payment Data (Payment file.zip or all_data.xlsx)")
+        up_file_main = st.file_uploader("Drop Payment file.zip or all_data.xlsx here to load Pending Payments Tracker:", type=["zip", "xlsx", "csv", "gz"], key="pay_up_main")
+        if up_file_main is not None:
+            st.session_state["_pay_file_bytes"] = up_file_main.getvalue()
+            st.session_state["_pay_file_name"] = up_file_main.name
+            st.rerun()
+        st.caption("Tip: Upload payment_data.csv.gz to your GitHub repo once for 1-second auto-load.")
         st.stop()
 
     # ------------------------------------------------------------------
@@ -2261,7 +2290,7 @@ def render_payment_status_module():
         render_pay_excel_box(d2, "Full Payment Excel", f"Payment_Full_Report_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _full_pay_xl, "pay_full", (filter_sig, grp_mode), btn_type="primary")
 
 
-if active_module == "🚚 Network Utilization & CPK":
+if active_module == "NU":
     render_network_utilization_module()
 else:
     render_payment_status_module()
