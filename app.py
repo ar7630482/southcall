@@ -554,8 +554,8 @@ def build_unified_vehicle_table(dly_sub, mcd_sub):
     )
     df_all = df_all.sort_values(["Util_Pct", "Total_Cost"], ascending=[True, False]).reset_index(drop=True)
     cols = [
-        "VehicleNo", "Status", "Util_Pct", "CPK", "Total_Cost", "Rate", "Cap", "Total_Wt", "Total_Cap", "Units",
-        "Mode", "LH_Group", "Primary_Type", "VehicleModel", "VendorRO", "VendorBranch", "ContractType", "Vendor",
+        "VehicleNo", "Status", "Util_Pct", "CPK", "Total_Cost", "Rate", "Vendor", "Cap", "Total_Wt", "Total_Cap", "Units",
+        "Mode", "LH_Group", "Primary_Type", "VehicleModel", "VendorRO", "VendorBranch", "ContractType",
         "MCD_Wt", "OFD_Wt", "Pickup_Wt", "Coloader_Wt",
     ]
     return df_all[cols]
@@ -578,12 +578,15 @@ def build_rate_disparity_table(uni_df):
             above = grp[grp["Rate"] > mn]
             mult = 1.0 if "Month" in str(ct) else 26.0
             est_sav = float((above["Rate"] - mn).sum()) * mult
+            min_ven = ", ".join(sorted(set(grp[grp["Rate"] == mn]["Vendor"].dropna().astype(str)))[:2])
+            max_ven = ", ".join(sorted(set(grp[grp["Rate"] == mx]["Vendor"].dropna().astype(str)))[:2])
             costly_v = ", ".join(above.sort_values("Rate", ascending=False)["VehicleNo"].head(4).tolist())
             note = "Check ERP rate entry (very low min rate)" if ("Month" in str(ct) and mn < 15000) else f"Align {len(above)} costly vehicle(s) to Rs.{mn:,.0f}"
             rows.append({
                 "RO": ro, "Branch": br, "Vehicle Model": mod,
                 "Est Monthly Saving (Rs)": int(round(est_sav)), "Rate Gap (Rs)": int(round(mx - mn)),
-                "Min Rate (Rs)": int(round(mn)), "Max Rate (Rs)": int(round(mx)),
+                "Min Rate (Rs)": int(round(mn)), "Min Rate Vendor": min_ven,
+                "Max Rate (Rs)": int(round(mx)), "Max Rate Vendor": max_ven,
                 "Costly Count": len(above), "Total Vehs": len(grp), "Cap (kg)": int(round(cap)),
                 "Contract Type": ct, "Costly Vehicles": costly_v, "Action Note": note,
             })
@@ -950,8 +953,18 @@ with tab3:
         if ev_r and ev_r.selection.rows:
             row_r = rdb_df.iloc[ev_r.selection.rows[0]]
             st.info(f"All Vehicles in {row_r['Branch']} | {row_r['Vehicle Model']} ({row_r['Cap (kg)']} kg, {row_r['Contract Type']})")
-            sub_r = uni_df[(uni_df["Mode"] == "Day-wise") & (uni_df["VendorRO"] == row_r["RO"]) & (uni_df["VendorBranch"] == row_r["Branch"]) & (uni_df["VehicleModel"] == row_r["Vehicle Model"]) & (uni_df["Cap"].round(0).astype(int) == row_r["Cap (kg)"]) & (uni_df["ContractType"] == row_r["Contract Type"])].sort_values("Rate", ascending=False)
-            st.dataframe(sub_r, width="stretch", hide_index=True)
+            sub_r = uni_df[(uni_df["Mode"] == "Day-wise") & (uni_df["VendorRO"] == row_r["RO"]) & (uni_df["VendorBranch"] == row_r["Branch"]) & (uni_df["VehicleModel"] == row_r["Vehicle Model"]) & (uni_df["Cap"].round(0).astype(int) == row_r["Cap (kg)"]) & (uni_df["ContractType"] == row_r["Contract Type"])].sort_values("Rate", ascending=False).copy()
+            sub_r_cols = [
+                "VehicleNo", "Rate", "Vendor", "Status", "Util_Pct", "CPK", "Total_Cost",
+                "Cap", "Total_Wt", "Total_Cap", "Units", "Primary_Type", "ContractType",
+                "VehicleModel", "VendorRO", "VendorBranch"
+            ]
+            sub_r = sub_r[[c for c in sub_r_cols if c in sub_r.columns]].reset_index(drop=True)
+            st_sub_r = style_table(
+                sub_r, util_cols=["Util_Pct"], cpk_cols=["CPK"], status_cols=["Status"],
+                fmt_map={"Rate": "₹{:,.0f}", "Total_Cost": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Wt": "{:,.0f}", "Total_Cap": "{:,.0f}"},
+            )
+            st.dataframe(st_sub_r, width="stretch", hide_index=True)
 
 # ------------------------------------------------------------------
 # TAB 4: TRIP-WISE LINEHAUL (NATIONAL, ZONAL, FIXED-PER-TRIP REGIONAL)
