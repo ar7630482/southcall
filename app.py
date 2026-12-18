@@ -760,7 +760,7 @@ def process_south_datasets(dly_list, det_list, rl_list, div30_vehicles=None):
 
 
 
-CACHE_SCHEMA_VER = "v10_exec_tables_cap"
+CACHE_SCHEMA_VER = "v11_rate_series"
 
 
 def ensure_south_schema(dly_s, mcd_s):
@@ -1468,9 +1468,10 @@ with tab3:
             st.info(f"All Vehicles in {row_r['Branch']} | {row_r['Vehicle Model']} ({row_r['Cap (kg)']} kg, {row_r['Contract Type']})")
             sub_r = uni_df[(uni_df["Mode"] == "Day-wise") & (uni_df["VendorRO"] == row_r["RO"]) & (uni_df["VendorBranch"] == row_r["Branch"]) & (uni_df["VehicleModel"] == row_r["Vehicle Model"]) & (uni_df["Cap"].round(0).astype(int) == row_r["Cap (kg)"]) & (uni_df["ContractType"] == row_r["Contract Type"])].sort_values("Rate", ascending=False).copy()
             sub_r_cols = [
-                "VehicleNo", "Rate", "Vendor", "Status", "Util_Pct", "CPK", "Total_Cost",
+                "VehicleNo", "ContractType", "Primary_Type", "Rate", "Vendor",
+                "Status", "Util_Pct", "CPK", "Total_Cost",
                 "VehicleModel", "Cap", "Total_Wt", "Total_Cap", "Units",
-                "Primary_Type", "ContractType", "VendorRO", "VendorBranch"
+                "VendorRO", "VendorBranch"
             ]
             sub_r = sub_r[[c for c in sub_r_cols if c in sub_r.columns]].reset_index(drop=True)
             render_exec_html_table(disp_uni(sub_r), height=320, util_cols=["Util %"], cpk_cols=["CPK"], status_cols=["Status"])
