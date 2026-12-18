@@ -219,19 +219,21 @@ def add_grand_total_row(df, overrides=None, skip_cols=None):
             continue
         if pd.api.types.is_numeric_dtype(df[col]) and not pd.api.types.is_bool_dtype(df[col]):
             cl = str(col).lower()
-            is_non_additive = (
-                ("util" in cl and "status" not in cl)
-                or ("cpk" in cl)
-                or ("avg " in cl)
-                or ("max " in cl)
-                or ("days pending" in cl)
-                or ("per trip cost" in cl)
-                or (cl in ("rate", "cap (kg)", "min rate (rs)", "max rate (rs)", "rate gap (rs)", "erp rate", "contract rate (₹)"))
-            )
-            if is_non_additive:
-                gt[col] = np.nan
+            s_num = pd.to_numeric(df[col], errors="coerce").dropna()
+            if ("util" in cl and "status" not in cl) or ("cpk" in cl) or ("per trip cost" in cl):
+                gt[col] = 0.0
+            elif "avg " in cl or "days pending" in cl:
+                gt[col] = round(float(s_num.mean()), 1) if not s_num.empty else 0.0
+            elif "max " in cl:
+                gt[col] = int(round(float(s_num.max()))) if not s_num.empty else 0
+            elif cl == "min rate (rs)":
+                gt[col] = int(round(float(s_num.min()))) if not s_num.empty else 0
+            elif cl in ("max rate (rs)", "rate gap (rs)"):
+                gt[col] = int(round(float(s_num.max()))) if not s_num.empty else 0
+            elif cl in ("rate", "cap (kg)", "erp rate", "contract rate (₹)"):
+                gt[col] = int(round(float(s_num.mean()))) if not s_num.empty else 0
             else:
-                s_val = float(pd.to_numeric(df[col], errors="coerce").fillna(0).sum())
+                s_val = float(s_num.sum()) if not s_num.empty else 0.0
                 gt[col] = int(round(s_val)) if pd.api.types.is_integer_dtype(df[col]) else round(s_val, 2)
         else:
             gt[col] = ""
@@ -255,6 +257,8 @@ def add_grand_total_row(df, overrides=None, skip_cols=None):
             gt[c_col] = round(tot_cost / tot_wt, 2)
     if "Per Trip Cost" in df.columns and "Per Trip Cost" not in ov and tot_trips > 0:
         gt["Per Trip Cost"] = int(round(tot_cost / tot_trips))
+    if "Cap (kg)" in df.columns and "Cap (kg)" not in ov and pd.api.types.is_numeric_dtype(df["Cap (kg)"]) and tot_trips > 0 and tot_cap > 0:
+        gt["Cap (kg)"] = int(round(tot_cap / tot_trips))
 
     gt_df = pd.DataFrame([gt], columns=df.columns)
     return pd.concat([gt_df, df], ignore_index=True)
@@ -604,7 +608,7 @@ def disp_uni(df):
     })
 
 
-def build_filter_meta(sel_period, sel_ro, sel_branch, sel_lh, sel_route_pair, sel_model, q_search):
+def build_filter_meta(sel_period, sel_ro, sel_branch, sel_lh, sel_route_pair, sel_direction, sel_model, q_search):
     parts_lbl = [sel_period]
     parts_tag = ["P1" if "Oct" in sel_period else ("P2" if "Nov" in sel_period else "2M")]
     if sel_ro != "ALL SOUTH":
@@ -623,6 +627,10 @@ def build_filter_meta(sel_period, sel_ro, sel_branch, sel_lh, sel_route_pair, se
         rp_short = re.sub(r"[^A-Za-z0-9-]+", "_", sel_route_pair).strip("_")[:22]
         parts_lbl.append(f"Route: {sel_route_pair}")
         parts_tag.append(rp_short)
+    if sel_direction != "ALL DIRECTIONS":
+        dir_short = re.sub(r"[^A-Za-z0-9]+", "_", sel_direction).strip("_")[:22]
+        parts_lbl.append(f"Dir: {sel_direction}")
+        parts_tag.append(dir_short)
     if sel_model != "ALL MODELS":
         m_short = re.sub(r"[^A-Za-z0-9]+", "_", sel_model).strip("_")[:18]
         parts_lbl.append(f"Model: {sel_model}")
@@ -906,7 +914,7 @@ def process_south_datasets(dly_list, det_list, rl_list, div30_vehicles=None):
 
 
 
-CACHE_SCHEMA_VER = "v11_rate_series"
+CACHE_SCHEMA_VER = "v12_dir_sort_persist"
 
 
 def ensure_south_schema(dly_s, mcd_s):
@@ -1163,7 +1171,13 @@ def build_tripwise_pair_table(mcd_sub, _v=CACHE_SCHEMA_VER):
     g["Status"] = np.where(g["Util_Pct"] < 60.0, "FAIL (<60%)", np.where(g["Util_Pct"] >= 80.0, "GOOD (>=80%)", "WATCH (60-80%)"))
     for ic in ["Cap_Int", "Trips", "Carried_Wt", "Total_Cap", "Total_Cost", "Per_Trip_Cost"]:
         g[ic] = pd.to_numeric(g[ic], errors="coerce").fillna(0).round(0).astype(int)
-    g = g.sort_values(["Util_Pct", "Total_Cost"], ascending=[True, False]).reset_index(drop=True)
+    # Group UP & DOWN directions of each Route Pair together, ordered by worst Route Pair Util % first
+    g["_pair_min_util"] = g.groupby("Route_Pair")["Util_Pct"].transform("min")
+    g["_pair_tot_cost"] = g.groupby("Route_Pair")["Total_Cost"].transform("sum")
+    g = g.sort_values(
+        ["_pair_min_util", "_pair_tot_cost", "Route_Pair", "Direction", "Cap_Int"],
+        ascending=[True, False, True, True, False],
+    ).drop(columns=["_pair_min_util", "_pair_tot_cost"]).reset_index(drop=True)
     col_order = ["Route_Pair", "Direction", "Status", "Util_Pct", "CPK", "Per_Trip_Cost", "Total_Cost", "Cap_Int", "Trips", "Carried_Wt", "Total_Cap", "Final_Type", "Origin_RO", "Dest_RO", "Vendors"]
     return g[col_order]
 
@@ -1776,6 +1790,9 @@ def render_network_utilization_module():
                 st.session_state["_nu_zip_bytes"] = up_zip_sb.getvalue()
             if "_nu_zip_bytes" in st.session_state:
                 dly_s, mcd_s = load_from_uploaded_zip(st.session_state["_nu_zip_bytes"], div30_tuple)
+                if st.button("🗑️ Remove Uploaded ZIP", key="nu_rm_zip", width="stretch"):
+                    st.session_state.pop("_nu_zip_bytes", None)
+                    st.rerun()
 
     if dly_s.empty and mcd_s.empty:
         st.subheader("Upload Network Utilization Data (Monthly Util.zip)")
@@ -1789,28 +1806,50 @@ def render_network_utilization_module():
     dly_s, mcd_s = ensure_south_schema(dly_s, mcd_s)
 
     # ------------------------------------------------------------------
-    # HEADER + FULL SCREEN TOGGLE
+    # HEADER + RESET FILTERS + FULL SCREEN TOGGLE
     # ------------------------------------------------------------------
-    h_c1, h_c2 = st.columns([5.2, 1.0])
+    if "_nu_persist" not in st.session_state:
+        st.session_state["_nu_persist"] = {}
+    _nup = st.session_state["_nu_persist"]
+
+    def _reset_nu_filters():
+        st.session_state["_nu_persist"] = {}
+        for _k in ("_nu_pick_mod", "_nu_pick_veh", "_nu_pick_rdb", "_nu_pick_tw"):
+            st.session_state.pop(_k, None)
+
+    h_c1, h_c2, h_c3 = st.columns([4.4, 0.9, 1.0])
     h_c1.title("South Zone Contract Vehicle Review")
-    full_screen = h_c2.toggle("Full-Screen Tables", value=False)
+    h_c2.button("🔄 Reset Filters", key="nu_reset_btn", width="stretch", on_click=_reset_nu_filters)
+    full_screen = h_c3.toggle("Full-Screen Tables", value=bool(_nup.get("fs", False)), key="nu_fs_toggle")
+    _nup["fs"] = full_screen
     tbl_h = 620 if full_screen else 400
 
     # ------------------------------------------------------------------
-    # TOP CASCADING FILTER BAR (PERIOD, RO, BRANCH, LH WISE, VEHICLE MODEL, SEARCH)
+    # TOP CASCADING FILTER BAR (PERIOD, RO, BRANCH, LH WISE, ROUTE PAIR, DIRECTION, MODEL, SEARCH)
     # ------------------------------------------------------------------
-    f_c1, f_c2, f_c3, f_c4, f_c5, f_c6, f_c7 = st.columns([1.25, 0.85, 1.2, 0.9, 1.15, 1.1, 1.0])
+    f_c1, f_c2, f_c3, f_c4, f_c5, f_c6, f_c7, f_c8 = st.columns([1.15, 0.78, 1.05, 0.82, 1.05, 1.12, 0.98, 0.95])
     periods = ["Both Months (Combined)"] + sorted(set(dly_s["Period"].dropna().unique()) | set(mcd_s["Period"].dropna().unique()))
-    sel_period = f_c1.selectbox("Period", periods, index=len(periods) - 1)
-    sel_ro = f_c2.selectbox("RO", ["ALL SOUTH"] + SOUTH_ROS, index=0)
+    _p_def = _nup.get("period", periods[-1])
+    sel_period = f_c1.selectbox("Period", periods, index=periods.index(_p_def) if _p_def in periods else len(periods) - 1)
+    _nup["period"] = sel_period
+
+    ro_list = ["ALL SOUTH"] + SOUTH_ROS
+    _ro_def = _nup.get("ro", "ALL SOUTH")
+    sel_ro = f_c2.selectbox("RO", ro_list, index=ro_list.index(_ro_def) if _ro_def in ro_list else 0)
+    _nup["ro"] = sel_ro
 
     _tmp_b = dly_s if (sel_ro == "ALL SOUTH" or dly_s.empty) else dly_s[dly_s["VendorRO"] == sel_ro]
     br_opts = ["ALL BRANCHES"] + (sorted(_tmp_b["VendorBranch"].dropna().unique().tolist()) if not _tmp_b.empty else [])
-    sel_branch = f_c3.selectbox("Branch", br_opts, index=0)
+    _br_def = _nup.get("branch", "ALL BRANCHES")
+    sel_branch = f_c3.selectbox("Branch", br_opts, index=br_opts.index(_br_def) if _br_def in br_opts else 0)
+    _nup["branch"] = sel_branch
 
-    sel_lh = f_c4.selectbox("LH Wise", ["ALL", "National", "Zonal", "Regional", "Feeder"], index=0, help="Feeder includes Feeder, CO-LOADER, OFD, and PickUp")
+    lh_opts = ["ALL", "National", "Zonal", "Regional", "Feeder"]
+    _lh_def = _nup.get("lh", "ALL")
+    sel_lh = f_c4.selectbox("LH Wise", lh_opts, index=lh_opts.index(_lh_def) if _lh_def in lh_opts else 0, help="Feeder includes Feeder, CO-LOADER, OFD, and PickUp")
+    _nup["lh"] = sel_lh
 
-    # Cascading Route Pair filter from MCD / Route Lookup (includes BWNDLH-CHIH, BLRSH-DELAP, BWNDLH-HYDH, Zonal & Regional routes!)
+    # Cascading Route Pair -> Direction filters from MCD / Route Lookup
     _tmp_rp = mcd_s.copy()
     if not _tmp_rp.empty:
         if sel_period != "Both Months (Combined)":
@@ -1823,13 +1862,25 @@ def render_network_utilization_module():
             _bc = sel_branch.split("-")[0].strip()
             _tmp_rp = _tmp_rp[(_tmp_rp["Origin"] == _bc) | (_tmp_rp["Dest"] == _bc) | (_tmp_rp["VendorBranch"] == sel_branch)]
     rp_opts = ["ALL ROUTES"] + (sorted(_tmp_rp["Route_Pair"].dropna().unique().tolist()) if not _tmp_rp.empty else [])
-    sel_route_pair = f_c5.selectbox("Route Pair", rp_opts, index=0, help="Trip-wise Route Pairs (e.g. BWNDLH-CHIH, BLRSH-DELAP, BWNDLH-HYDH)")
+    _rp_def = _nup.get("route_pair", "ALL ROUTES")
+    sel_route_pair = f_c5.selectbox("Route Pair", rp_opts, index=rp_opts.index(_rp_def) if _rp_def in rp_opts else 0, help="Trip-wise Route Pairs (e.g. BWNDLH-CHIH, BLRSH-DELAP, CLTH-COKH)")
+    _nup["route_pair"] = sel_route_pair
+
+    _tmp_dir = _tmp_rp if (sel_route_pair == "ALL ROUTES" or _tmp_rp.empty) else _tmp_rp[_tmp_rp["Route_Pair"] == sel_route_pair]
+    dir_opts = ["ALL DIRECTIONS"] + (sorted(_tmp_dir["Direction"].dropna().unique().tolist()) if not _tmp_dir.empty else [])
+    _dir_def = _nup.get("direction", "ALL DIRECTIONS")
+    sel_direction = f_c6.selectbox("Direction", dir_opts, index=dir_opts.index(_dir_def) if _dir_def in dir_opts else 0, help="UP / DOWN Direction (e.g. CLTH -> COKH, COKH -> CLTH)")
+    _nup["direction"] = sel_direction
 
     _tmp_m = _tmp_b if (sel_branch == "ALL BRANCHES" or _tmp_b.empty) else _tmp_b[_tmp_b["VendorBranch"] == sel_branch]
     mod_opts = ["ALL MODELS"] + (sorted(_tmp_m["VehicleModel"].dropna().unique().tolist()) if not _tmp_m.empty else [])
-    sel_model = f_c6.selectbox("Vehicle Model", mod_opts, index=0)
+    _m_def = _nup.get("model", "ALL MODELS")
+    sel_model = f_c7.selectbox("Vehicle Model", mod_opts, index=mod_opts.index(_m_def) if _m_def in mod_opts else 0)
+    _nup["model"] = sel_model
 
-    q_search = f_c7.text_input("Search", placeholder="Veh / Vendor / Route").strip().upper()
+    _q_def = _nup.get("search", "")
+    q_search = f_c8.text_input("Search", value=_q_def, placeholder="Veh / Vendor / Route").strip().upper()
+    _nup["search"] = q_search
 
     # Apply Filters cleanly to BOTH dly_f AND mcd_f (100% empty-safe)
     dly_f = dly_s.copy()
@@ -1851,6 +1902,10 @@ def render_network_utilization_module():
         if not mcd_f.empty: mcd_f = mcd_f[mcd_f["Route_Pair"] == sel_route_pair]
         kept_rp_v = set(mcd_f["VehicleNo"].unique()) if not mcd_f.empty else set()
         if not dly_f.empty: dly_f = dly_f[dly_f["VehicleNo"].isin(kept_rp_v)]
+    if sel_direction != "ALL DIRECTIONS":
+        if not mcd_f.empty: mcd_f = mcd_f[mcd_f["Direction"] == sel_direction]
+        kept_dir_v = set(mcd_f["VehicleNo"].unique()) if not mcd_f.empty else set()
+        if not dly_f.empty: dly_f = dly_f[dly_f["VehicleNo"].isin(kept_dir_v)]
     if sel_model != "ALL MODELS":
         if not dly_f.empty: dly_f = dly_f[dly_f["VehicleModel"] == sel_model]
         kept_v = set(dly_f["VehicleNo"].unique()) if not dly_f.empty else set()
@@ -1859,7 +1914,7 @@ def render_network_utilization_module():
         if not dly_f.empty:
             dly_f = dly_f[dly_f["VehicleNo"].str.contains(q_search, na=False, regex=False) | dly_f["VendorName"].str.contains(q_search, na=False, regex=False) | dly_f["VendorBranch"].str.contains(q_search, na=False, regex=False)]
         if not mcd_f.empty:
-            mcd_f = mcd_f[mcd_f["VehicleNo"].str.contains(q_search, na=False, regex=False) | mcd_f["VendorName"].str.contains(q_search, na=False, regex=False) | mcd_f["Final_Route"].str.contains(q_search, na=False, regex=False) | mcd_f["Route_Pair"].str.contains(q_search, na=False, regex=False)]
+            mcd_f = mcd_f[mcd_f["VehicleNo"].str.contains(q_search, na=False, regex=False) | mcd_f["VendorName"].str.contains(q_search, na=False, regex=False) | mcd_f["Final_Route"].str.contains(q_search, na=False, regex=False) | mcd_f["Route_Pair"].str.contains(q_search, na=False, regex=False) | mcd_f["Direction"].str.contains(q_search, na=False, regex=False)]
 
     # Unified Hybrid Tables (Zero 0-bug for National LH!)
     uni_df = build_unified_vehicle_table(dly_f, mcd_f)
@@ -1885,8 +1940,8 @@ def render_network_utilization_module():
     k5.metric("Overall CPK", f"₹{h_cpk:.2f}/kg")
     k6.metric("Rate Gap Saving", f"₹{sav_tot/1e5:.2f} L/mo")
 
-    filter_title, filter_tag = build_filter_meta(sel_period, sel_ro, sel_branch, sel_lh, sel_route_pair, sel_model, q_search)
-    filter_sig = (sel_period, sel_ro, sel_branch, sel_lh, sel_route_pair, sel_model, q_search)
+    filter_title, filter_tag = build_filter_meta(sel_period, sel_ro, sel_branch, sel_lh, sel_route_pair, sel_direction, sel_model, q_search)
+    filter_sig = (sel_period, sel_ro, sel_branch, sel_lh, sel_route_pair, sel_direction, sel_model, q_search)
 
     # Build Summary Tables once (100% synced with active filters!)
     if not uni_df.empty:
@@ -2084,10 +2139,16 @@ def render_network_utilization_module():
                 return sh
             render_excel_download_box(t1_h2, "Tab 1 Excel", f"Tab1_Model_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t1_sheets, "tab1", filter_sig)
             st_mod = style_table(mod_piv_gt, util_cols=["Util %"], cpk_cols=["CPK"], fail_cols=["Fail Vehs"])
-            ev_mod = st.dataframe(st_mod, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
+            ev_mod = st.dataframe(st_mod, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row", key="nu_df_mod")
             if ev_mod and ev_mod.selection.rows and 0 < ev_mod.selection.rows[0] <= len(mod_piv):
-                picked_mod = mod_piv.iloc[ev_mod.selection.rows[0] - 1]["Vehicle Model"]
-                st.info(f"Vehicles under Model: {picked_mod}")
+                st.session_state["_nu_pick_mod"] = mod_piv.iloc[ev_mod.selection.rows[0] - 1]["Vehicle Model"]
+            picked_mod = st.session_state.get("_nu_pick_mod")
+            if picked_mod and picked_mod in set(mod_piv["Vehicle Model"].tolist()):
+                _pm1, _pm2 = st.columns([5.0, 1.0])
+                _pm1.info(f"Vehicles under Model: {picked_mod}")
+                if _pm2.button("✖ Close", key="nu_clr_mod", width="stretch"):
+                    st.session_state.pop("_nu_pick_mod", None)
+                    st.rerun()
                 sub_mod_raw = uni_df[uni_df["VehicleModel"] == picked_mod].reset_index(drop=True)
                 sub_mod_gt = add_grand_total_row(disp_uni(sub_mod_raw))
                 render_exec_html_table(sub_mod_gt, height=360, util_cols=["Util %"], cpk_cols=["CPK"], status_cols=["Status"])
@@ -2137,11 +2198,19 @@ def render_network_utilization_module():
             st.info("No vehicles match this Status / CPK filter.")
         else:
             st_vd = style_table(vd_disp_gt, util_cols=["Util %"], cpk_cols=["CPK"], status_cols=["Status"])
-            ev_vd = st.dataframe(st_vd, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
+            ev_vd = st.dataframe(st_vd, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row", key="nu_df_vd")
             if ev_vd and ev_vd.selection.rows and 0 < ev_vd.selection.rows[0] <= len(vd_show):
-                row_v = vd_show.iloc[ev_vd.selection.rows[0] - 1]
-                picked_v = row_v["VehicleNo"]
-                st.info(f"Raw History — {picked_v} ({row_v['Mode']})")
+                _rv = vd_show.iloc[ev_vd.selection.rows[0] - 1]
+                st.session_state["_nu_pick_veh"] = (_rv["VehicleNo"], _rv["Mode"])
+            _pv = st.session_state.get("_nu_pick_veh")
+            if _pv and _pv[0] in set(vd_show["VehicleNo"].tolist()):
+                picked_v, _pv_mode = _pv
+                row_v = {"VehicleNo": picked_v, "Mode": _pv_mode}
+                _pv1, _pv2 = st.columns([5.0, 1.0])
+                _pv1.info(f"Raw History — {picked_v} ({row_v['Mode']})")
+                if _pv2.button("✖ Close", key="nu_clr_veh", width="stretch"):
+                    st.session_state.pop("_nu_pick_veh", None)
+                    st.rerun()
                 if row_v["Mode"] == "Trip-wise":
                     raw_v = add_grand_total_row(format_raw_mcd_logical(mcd_f, veh_set={picked_v}))
                     render_exec_html_table(raw_v, height=340, util_cols=["Util %"], cpk_cols=["CPK (₹/kg)"])
@@ -2169,10 +2238,19 @@ def render_network_utilization_module():
                 return sh
             render_excel_download_box(t3_h2, "Tab 3 Excel", f"Tab3_RateGaps_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t3_sheets, "tab3", filter_sig)
             st_r = style_table(rdb_gt, saving_cols=["Est Monthly Saving (Rs)", "Rate Gap (Rs)"], fmt_map={"Min Rate (Rs)": "₹{:,.0f}", "Max Rate (Rs)": "₹{:,.0f}", "Rate Gap (Rs)": "₹{:,.0f}", "Est Monthly Saving (Rs)": "₹{:,.0f}"})
-            ev_r = st.dataframe(st_r, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
+            ev_r = st.dataframe(st_r, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row", key="nu_df_rdb")
             if ev_r and ev_r.selection.rows and 0 < ev_r.selection.rows[0] <= len(rdb_df):
-                row_r = rdb_df.iloc[ev_r.selection.rows[0] - 1]
-                st.info(f"All Vehicles in {row_r['Branch']} | {row_r['Vehicle Model']} ({row_r['Cap (kg)']} kg, {row_r['Contract Type']})")
+                _rr = rdb_df.iloc[ev_r.selection.rows[0] - 1]
+                st.session_state["_nu_pick_rdb"] = (_rr["RO"], _rr["Branch"], _rr["Vehicle Model"], int(_rr["Cap (kg)"]), _rr["Contract Type"])
+            _pr = st.session_state.get("_nu_pick_rdb")
+            _m_rdb = rdb_df[(rdb_df["RO"] == _pr[0]) & (rdb_df["Branch"] == _pr[1]) & (rdb_df["Vehicle Model"] == _pr[2]) & (rdb_df["Cap (kg)"] == _pr[3]) & (rdb_df["Contract Type"] == _pr[4])] if _pr else pd.DataFrame()
+            if not _m_rdb.empty:
+                row_r = _m_rdb.iloc[0]
+                _pr1, _pr2 = st.columns([5.0, 1.0])
+                _pr1.info(f"All Vehicles in {row_r['Branch']} | {row_r['Vehicle Model']} ({row_r['Cap (kg)']} kg, {row_r['Contract Type']})")
+                if _pr2.button("✖ Close", key="nu_clr_rdb", width="stretch"):
+                    st.session_state.pop("_nu_pick_rdb", None)
+                    st.rerun()
                 sub_r = uni_df[(uni_df["Mode"] == "Day-wise") & (uni_df["VendorRO"] == row_r["RO"]) & (uni_df["VendorBranch"] == row_r["Branch"]) & (uni_df["VehicleModel"] == row_r["Vehicle Model"]) & (uni_df["Cap"].round(0).astype(int) == row_r["Cap (kg)"]) & (uni_df["ContractType"] == row_r["Contract Type"])].sort_values("Rate", ascending=False).copy()
                 sub_r_cols = [
                     "VehicleNo", "ContractType", "Primary_Type", "Rate", "Vendor",
@@ -2217,10 +2295,19 @@ def render_network_utilization_module():
                 return sh
             render_excel_download_box(t4_h2, "Tab 4 Excel", f"Tab4_Linehaul_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t4_sheets, "tab4", filter_sig)
             st_tw = style_table(tw_disp_gt, util_cols=["Util %"], cpk_cols=["CPK"], status_cols=["Status"])
-            ev_tw = st.dataframe(st_tw, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
+            ev_tw = st.dataframe(st_tw, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row", key="nu_df_tw")
             if ev_tw and ev_tw.selection.rows and 0 < ev_tw.selection.rows[0] <= len(tw_df):
-                r_tw = tw_df.iloc[ev_tw.selection.rows[0] - 1]
-                st.info(f"Raw MCD Trips — {r_tw['Direction']} ({int(r_tw['Cap_Int'])} kg)")
+                _rtw = tw_df.iloc[ev_tw.selection.rows[0] - 1]
+                st.session_state["_nu_pick_tw"] = (_rtw["Direction"], int(_rtw["Cap_Int"]), _rtw["Final_Type"])
+            _ptw = st.session_state.get("_nu_pick_tw")
+            _m_tw = tw_df[(tw_df["Direction"] == _ptw[0]) & (tw_df["Cap_Int"] == _ptw[1]) & (tw_df["Final_Type"] == _ptw[2])] if _ptw else pd.DataFrame()
+            if not _m_tw.empty:
+                r_tw = _m_tw.iloc[0]
+                _tw1, _tw2 = st.columns([5.0, 1.0])
+                _tw1.info(f"Raw MCD Trips — {r_tw['Direction']} ({int(r_tw['Cap_Int'])} kg)")
+                if _tw2.button("✖ Close", key="nu_clr_tw", width="stretch"):
+                    st.session_state.pop("_nu_pick_tw", None)
+                    st.rerun()
                 sub_tw_m = mcd_f[(mcd_f["Direction"] == r_tw["Direction"]) & (mcd_f["Cap"].round(0).astype(int) == r_tw["Cap_Int"]) & (mcd_f["Final_Type"] == r_tw["Final_Type"])]
                 render_exec_html_table(add_grand_total_row(format_raw_mcd_logical(sub_tw_m)), height=340, util_cols=["Util %"], cpk_cols=["CPK (₹/kg)"])
 
@@ -2277,6 +2364,10 @@ def render_payment_status_module():
                 st.session_state["_pay_file_name"] = up_file_sb.name
             if "_pay_file_bytes" in st.session_state:
                 df_pay_all, raw_tot_cnt, excl_cnt = load_uploaded_payment(st.session_state["_pay_file_bytes"], st.session_state["_pay_file_name"])
+                if st.button("🗑️ Remove Uploaded File", key="pay_rm_file", width="stretch"):
+                    st.session_state.pop("_pay_file_bytes", None)
+                    st.session_state.pop("_pay_file_name", None)
+                    st.rerun()
 
     if df_pay_all.empty:
         st.subheader("Upload Payment Data (Payment file.zip or all_data.xlsx)")
@@ -2291,9 +2382,21 @@ def render_payment_status_module():
     # ------------------------------------------------------------------
     # HEADER + RECONCILIATION + FULL SCREEN TOGGLE
     # ------------------------------------------------------------------
-    hc1, hc2 = st.columns([5.2, 1.0])
+    if "_pay_persist" not in st.session_state:
+        st.session_state["_pay_persist"] = {}
+    _pp = st.session_state["_pay_persist"]
+
+    def _reset_pay_filters():
+        st.session_state["_pay_persist"] = {}
+        st.session_state["pay_top_bucket"] = "ALL BUCKETS"
+        st.session_state["pay_sel_bkt"] = "ALL BUCKETS"
+        st.session_state.pop("_pay_pick_grp", None)
+
+    hc1, hc2, hc3 = st.columns([4.4, 0.9, 1.0])
     hc1.title("Pending Payments Tracker")
-    full_screen = hc2.toggle("Full-Screen Tables", value=False, key="pay_fs_toggle")
+    hc2.button("🔄 Reset Filters", key="pay_reset_btn", width="stretch", on_click=_reset_pay_filters)
+    full_screen = hc3.toggle("Full-Screen Tables", value=bool(_pp.get("fs", False)), key="pay_fs_toggle")
+    _pp["fs"] = full_screen
     tbl_h = 620 if full_screen else 420
 
     st.caption(
@@ -2317,25 +2420,37 @@ def render_payment_status_module():
 
     fc1, fc2, fc3, fc4, fc5, fc6, fc7 = st.columns([0.82, 0.85, 1.0, 1.28, 0.95, 1.22, 1.0])
     zone_opts = ["ALL ZONES"] + sorted([z for z in df_pay_all["Zone"].unique() if z])
-    sel_zone = fc1.selectbox("Zone", zone_opts, index=0, key="pay_sel_zone")
+    _z_def = _pp.get("zone", "ALL ZONES")
+    sel_zone = fc1.selectbox("Zone", zone_opts, index=zone_opts.index(_z_def) if _z_def in zone_opts else 0)
+    _pp["zone"] = sel_zone
 
     _tmp_r = df_pay_all if sel_zone == "ALL ZONES" else df_pay_all[df_pay_all["Zone"] == sel_zone]
     ro_opts = ["ALL ROs"] + sorted([r for r in _tmp_r["RO Name"].unique() if r])
-    sel_ro = fc2.selectbox("RO", ro_opts, index=0, key="pay_sel_ro")
+    _pro_def = _pp.get("ro", "ALL ROs")
+    sel_ro = fc2.selectbox("RO", ro_opts, index=ro_opts.index(_pro_def) if _pro_def in ro_opts else 0)
+    _pp["ro"] = sel_ro
 
     month_opts = ["ALL MONTHS"] + _sort_months_desc([m for m in _tmp_r["Invoice Month"].unique() if m and m != "Unknown"])
-    sel_month = fc3.selectbox("Invoice Month", month_opts, index=0, key="pay_sel_month")
+    _pm_def = _pp.get("month", "ALL MONTHS")
+    sel_month = fc3.selectbox("Invoice Month", month_opts, index=month_opts.index(_pm_def) if _pm_def in month_opts else 0)
+    _pp["month"] = sel_month
 
     sel_bkt = fc4.selectbox("Payment Bucket", bkt_opts, key="pay_sel_bkt")
     st.session_state["pay_top_bucket"] = sel_bkt
 
     aging_opts = ["ALL AGING", "30+ Days (Critical)", "16-30 Days", "8-15 Days", "0-7 Days", "Paid"]
-    sel_aging = fc5.selectbox("Ageing / Days", aging_opts, index=0, key="pay_sel_aging")
+    _pa_def = _pp.get("aging", "ALL AGING")
+    sel_aging = fc5.selectbox("Ageing / Days", aging_opts, index=aging_opts.index(_pa_def) if _pa_def in aging_opts else 0)
+    _pp["aging"] = sel_aging
 
     cat_opts = ["ALL CATEGORIES"] + sorted([c for c in _tmp_r["Category"].unique() if c])
-    sel_cat = fc6.selectbox("Category", cat_opts, index=0, key="pay_sel_cat")
+    _pc_def = _pp.get("cat", "ALL CATEGORIES")
+    sel_cat = fc6.selectbox("Category", cat_opts, index=cat_opts.index(_pc_def) if _pc_def in cat_opts else 0)
+    _pp["cat"] = sel_cat
 
-    q_search = fc7.text_input("Search", placeholder="Bill / Vendor / Veh", key="pay_q_search").strip().upper()
+    _pq_def = _pp.get("search", "")
+    q_search = fc7.text_input("Search", value=_pq_def, placeholder="Bill / Vendor / Veh").strip().upper()
+    _pp["search"] = q_search
 
     # Quick 1-Click Upper Bucket Filter Pills (on_click callback prevents StreamlitWidgetAlreadyInstantiatedError)
     pill_cols = st.columns([1.45, 0.9, 1.35, 1.15, 1.1, 0.85])
@@ -2495,10 +2610,17 @@ def render_payment_status_module():
             }
         render_pay_excel_box(t1_c2, "Tab 1 Excel", f"Payment_{grp_mode}_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t1_xl, "pay_t1", (filter_sig, grp_mode))
 
-        ev_sum = st.dataframe(style_pay_df(pay_sum_gt), width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
+        ev_sum = st.dataframe(style_pay_df(pay_sum_gt), width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row", key="pay_df_sum")
         if ev_sum and ev_sum.selection.rows and 0 < ev_sum.selection.rows[0] <= len(pay_sum):
-            picked_g = pay_sum.iloc[ev_sum.selection.rows[0] - 1][g_lbl]
-            st.info(f"Invoices for **{picked_g}** (sorted by highest Days Pending)")
+            st.session_state["_pay_pick_grp"] = (grp_mode, pay_sum.iloc[ev_sum.selection.rows[0] - 1][g_lbl])
+        _pg = st.session_state.get("_pay_pick_grp")
+        if _pg and _pg[0] == grp_mode and _pg[1] in set(pay_sum[g_lbl].tolist()):
+            picked_g = _pg[1]
+            _pg1, _pg2 = st.columns([5.0, 1.0])
+            _pg1.info(f"Invoices for **{picked_g}** (sorted by highest Days Pending)")
+            if _pg2.button("✖ Close", key="pay_clr_grp", width="stretch"):
+                st.session_state.pop("_pay_pick_grp", None)
+                st.rerun()
             sub_g = df_f[g_clean == picked_g].sort_values(["Days Pending", "Amount"], ascending=[False, False])
             sub_disp = add_invoice_grand_total(format_detailed_invoices_logical(sub_g.head(300)), sub_g)
             render_pay_html_table(sub_disp, height=360, status_cols=["Payment Bucket", "ERP Status", "Aging Bucket"], days_cols=["Days Pending"])
