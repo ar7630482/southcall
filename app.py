@@ -464,8 +464,65 @@ def process_south_datasets(dly_list, det_list, rl_list, div30_vehicles=None):
     return dly_s, mcd_s
 
 
+
+CACHE_SCHEMA_VER = "v5_bulletproof_south"
+
+
+def ensure_south_schema(dly_s, mcd_s):
+    """Guarantee every required column exists even if Streamlit cache or uploaded files differ."""
+    dly_s = dly_s.copy() if isinstance(dly_s, pd.DataFrame) else pd.DataFrame()
+    mcd_s = mcd_s.copy() if isinstance(mcd_s, pd.DataFrame) else pd.DataFrame()
+
+    if not dly_s.empty:
+        for col, default in [
+            ("Period", "Unknown"), ("Date", ""), ("VehicleNo", ""), ("VendorRO", "UNKNOWN"),
+            ("VendorBranch", "UNKNOWN"), ("VendorName", "UNKNOWN"), ("VehicleModel", "UNKNOWN"),
+            ("Primary_Type", "OFD"), ("ContractType", ""),
+        ]:
+            if col not in dly_s.columns:
+                dly_s[col] = default
+            dly_s[col] = dly_s[col].fillna(default).astype(str).str.strip()
+        for col in ["VehicleCapacity", "ContractCost", "NoOftrips", "ColoaderWt", "OFDWt", "MCDWt", "PickupWt", "TotalWt", "TotalCost", "Calc_Cost", "Day_Util_Pct", "Day_CPK"]:
+            if col not in dly_s.columns:
+                dly_s[col] = 0.0
+            dly_s[col] = pd.to_numeric(dly_s[col], errors="coerce").fillna(0.0)
+        if "Missing_Contract" not in dly_s.columns:
+            ct_d = dly_s["ContractType"].str.upper()
+            dly_s["Missing_Contract"] = ct_d.isin(["", "NAN", "NONE", "NULL"]) | (dly_s["VehicleCapacity"] <= 0) | (dly_s["ContractCost"] <= 0)
+        else:
+            dly_s["Missing_Contract"] = dly_s["Missing_Contract"].fillna(False).astype(bool)
+        dly_s["LH_Group"] = dly_s["Primary_Type"].apply(map_lh_group)
+
+    if not mcd_s.empty:
+        for col, default in [
+            ("Period", "Unknown"), ("Date", ""), ("VehicleNo", ""), ("VendorRO", "UNKNOWN"),
+            ("VendorBranch", "UNKNOWN"), ("VendorName", "UNKNOWN"), ("ContractType", ""),
+            ("Final_Type", "Regional LH"), ("Final_Route", "LOCAL"), ("Origin", ""), ("Dest", ""),
+            ("Origin_RO", "UNKNOWN"), ("Dest_RO", "UNKNOWN"), ("RefNumber", ""),
+        ]:
+            if col not in mcd_s.columns:
+                mcd_s[col] = default
+            mcd_s[col] = mcd_s[col].fillna(default).astype(str).str.strip()
+        for col in ["Cap", "Wt", "ContractCost_Raw", "Trips", "Cost", "Trip_Util_Pct", "Trip_CPK"]:
+            if col not in mcd_s.columns:
+                mcd_s[col] = 1.0 if col == "Trips" else 0.0
+            mcd_s[col] = pd.to_numeric(mcd_s[col], errors="coerce").fillna(1.0 if col == "Trips" else 0.0)
+        if "Route_Pair" not in mcd_s.columns:
+            mcd_s["Route_Pair"] = [f"{min(o, d)}-{max(o, d)}" for o, d in zip(mcd_s["Origin"], mcd_s["Dest"])]
+        else:
+            mcd_s["Route_Pair"] = mcd_s["Route_Pair"].fillna("UNKNOWN").astype(str).str.strip()
+        if "Direction" not in mcd_s.columns:
+            mcd_s["Direction"] = mcd_s["Origin"] + " -> " + mcd_s["Dest"]
+        else:
+            mcd_s["Direction"] = mcd_s["Direction"].fillna("UNKNOWN").astype(str).str.strip()
+        mcd_s["South_RO"] = mcd_s.apply(_south_ro_of_trip, axis=1)
+        mcd_s["LH_Group"] = mcd_s["Final_Type"].apply(map_lh_group)
+
+    return dly_s, mcd_s
+
+
 @st.cache_data(show_spinner=False)
-def load_prebuilt_south_gz(div30_tuple):
+def load_prebuilt_south_gz(div30_tuple, _v=CACHE_SCHEMA_VER):
     dly_s = pd.read_csv("south_daily.csv.gz", low_memory=False)
     mcd_s = pd.read_csv("south_mcd.csv.gz", low_memory=False)
     dly_s["LH_Group"] = dly_s["Primary_Type"].apply(map_lh_group)
@@ -485,7 +542,7 @@ def load_prebuilt_south_gz(div30_tuple):
 
 
 @st.cache_data(show_spinner="Reading Uploaded ZIP File...")
-def load_from_uploaded_zip(zip_bytes, div30_tuple):
+def load_from_uploaded_zip(zip_bytes, div30_tuple, _v=CACHE_SCHEMA_VER):
     dly_list, det_list, rl_list = [], [], []
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as z:
         names = z.namelist()
@@ -509,7 +566,7 @@ def load_from_uploaded_zip(zip_bytes, div30_tuple):
 # UNIFIED HYBRID VEHICLE ENGINE (INCLUDES NATIONAL LH BLRSH-DELAP, CHIH-BWNDLH, HYDH-BWNDLH!)
 # ------------------------------------------------------------------
 @st.cache_data(show_spinner=False)
-def build_unified_vehicle_table(dly_sub, mcd_sub):
+def build_unified_vehicle_table(dly_sub, mcd_sub, _v=CACHE_SCHEMA_VER):
     """
     Combines:
       1) Day-wise Fixed Month/Day vehicles from DailyReport (Regional, Feeder, OFD, PickUp, CO-LOADER)
@@ -590,7 +647,7 @@ def build_unified_vehicle_table(dly_sub, mcd_sub):
 
 
 @st.cache_data(show_spinner=False)
-def build_rate_disparity_table(uni_df):
+def build_rate_disparity_table(uni_df, _v=CACHE_SCHEMA_VER):
     if uni_df is None or uni_df.empty:
         return pd.DataFrame()
     dw = uni_df[uni_df["Mode"] == "Day-wise"].copy()
@@ -624,7 +681,7 @@ def build_rate_disparity_table(uni_df):
 
 
 @st.cache_data(show_spinner=False)
-def build_tripwise_pair_table(mcd_sub):
+def build_tripwise_pair_table(mcd_sub, _v=CACHE_SCHEMA_VER):
     if mcd_sub is None or mcd_sub.empty:
         return pd.DataFrame()
     tw = mcd_sub[mcd_sub["Final_Type"].isin(["National LH", "Zonal LH"]) | (mcd_sub["ContractType"].str.upper() == "FIXED PER TRIP")].copy()
@@ -723,6 +780,8 @@ with st.sidebar:
         if up_zip is not None:
             dly_s, mcd_s = load_from_uploaded_zip(up_zip.getvalue(), div30_tuple)
 
+dly_s, mcd_s = ensure_south_schema(dly_s, mcd_s)
+
 if dly_s.empty and mcd_s.empty:
     st.info("Upload Monthly Util.zip from the left sidebar to load data.")
     st.stop()
@@ -743,41 +802,43 @@ periods = ["Both Months (Combined)"] + sorted(set(dly_s["Period"].dropna().uniqu
 sel_period = f_c1.selectbox("Period", periods, index=len(periods) - 1)
 sel_ro = f_c2.selectbox("RO", ["ALL SOUTH"] + SOUTH_ROS, index=0)
 
-_tmp_b = dly_s if sel_ro == "ALL SOUTH" else dly_s[dly_s["VendorRO"] == sel_ro]
-br_opts = ["ALL BRANCHES"] + sorted(_tmp_b["VendorBranch"].dropna().unique().tolist())
+_tmp_b = dly_s if (sel_ro == "ALL SOUTH" or dly_s.empty) else dly_s[dly_s["VendorRO"] == sel_ro]
+br_opts = ["ALL BRANCHES"] + (sorted(_tmp_b["VendorBranch"].dropna().unique().tolist()) if not _tmp_b.empty else [])
 sel_branch = f_c3.selectbox("Branch", br_opts, index=0)
 
 sel_lh = f_c4.selectbox("LH Wise", ["ALL", "National", "Zonal", "Regional", "Feeder"], index=0, help="Feeder includes Feeder, CO-LOADER, OFD, and PickUp")
 
-_tmp_m = _tmp_b if sel_branch == "ALL BRANCHES" else _tmp_b[_tmp_b["VendorBranch"] == sel_branch]
-mod_opts = ["ALL MODELS"] + sorted(_tmp_m["VehicleModel"].dropna().unique().tolist())
+_tmp_m = _tmp_b if (sel_branch == "ALL BRANCHES" or _tmp_b.empty) else _tmp_b[_tmp_b["VendorBranch"] == sel_branch]
+mod_opts = ["ALL MODELS"] + (sorted(_tmp_m["VehicleModel"].dropna().unique().tolist()) if not _tmp_m.empty else [])
 sel_model = f_c5.selectbox("Vehicle Type / Model", mod_opts, index=0)
 
 q_search = f_c6.text_input("Search", placeholder="Vehicle / Vendor / Route").strip().upper()
 
-# Apply Filters cleanly to BOTH dly_f AND mcd_f
+# Apply Filters cleanly to BOTH dly_f AND mcd_f (100% empty-safe)
 dly_f = dly_s.copy()
 mcd_f = mcd_s.copy()
 if sel_period != "Both Months (Combined)":
-    dly_f = dly_f[dly_f["Period"] == sel_period]
-    mcd_f = mcd_f[mcd_f["Period"] == sel_period]
+    if not dly_f.empty: dly_f = dly_f[dly_f["Period"] == sel_period]
+    if not mcd_f.empty: mcd_f = mcd_f[mcd_f["Period"] == sel_period]
 if sel_ro != "ALL SOUTH":
-    dly_f = dly_f[dly_f["VendorRO"] == sel_ro]
-    mcd_f = mcd_f[(mcd_f["Origin_RO"] == sel_ro) | (mcd_f["Dest_RO"] == sel_ro) | (mcd_f["VendorRO"] == sel_ro)]
+    if not dly_f.empty: dly_f = dly_f[dly_f["VendorRO"] == sel_ro]
+    if not mcd_f.empty: mcd_f = mcd_f[(mcd_f["Origin_RO"] == sel_ro) | (mcd_f["Dest_RO"] == sel_ro) | (mcd_f["VendorRO"] == sel_ro)]
 if sel_branch != "ALL BRANCHES":
-    dly_f = dly_f[dly_f["VendorBranch"] == sel_branch]
+    if not dly_f.empty: dly_f = dly_f[dly_f["VendorBranch"] == sel_branch]
     br_code = sel_branch.split("-")[0].strip()
-    mcd_f = mcd_f[(mcd_f["Origin"] == br_code) | (mcd_f["Dest"] == br_code) | (mcd_f["VendorBranch"] == sel_branch)]
+    if not mcd_f.empty: mcd_f = mcd_f[(mcd_f["Origin"] == br_code) | (mcd_f["Dest"] == br_code) | (mcd_f["VendorBranch"] == sel_branch)]
 if sel_lh != "ALL":
-    dly_f = dly_f[dly_f["LH_Group"] == sel_lh]
-    mcd_f = mcd_f[mcd_f["LH_Group"] == sel_lh]
+    if not dly_f.empty: dly_f = dly_f[dly_f["LH_Group"] == sel_lh]
+    if not mcd_f.empty: mcd_f = mcd_f[mcd_f["LH_Group"] == sel_lh]
 if sel_model != "ALL MODELS":
-    dly_f = dly_f[dly_f["VehicleModel"] == sel_model]
-    kept_v = set(dly_f["VehicleNo"].unique())
-    mcd_f = mcd_f[mcd_f["VehicleNo"].isin(kept_v)]
+    if not dly_f.empty: dly_f = dly_f[dly_f["VehicleModel"] == sel_model]
+    kept_v = set(dly_f["VehicleNo"].unique()) if not dly_f.empty else set()
+    if not mcd_f.empty: mcd_f = mcd_f[mcd_f["VehicleNo"].isin(kept_v)]
 if q_search:
-    dly_f = dly_f[dly_f["VehicleNo"].str.contains(q_search, na=False) | dly_f["VendorName"].str.contains(q_search, na=False) | dly_f["VendorBranch"].str.contains(q_search, na=False)]
-    mcd_f = mcd_f[mcd_f["VehicleNo"].str.contains(q_search, na=False) | mcd_f["VendorName"].str.contains(q_search, na=False) | mcd_f["Final_Route"].str.contains(q_search, na=False) | mcd_f["Route_Pair"].str.contains(q_search, na=False)]
+    if not dly_f.empty:
+        dly_f = dly_f[dly_f["VehicleNo"].str.contains(q_search, na=False, regex=False) | dly_f["VendorName"].str.contains(q_search, na=False, regex=False) | dly_f["VendorBranch"].str.contains(q_search, na=False, regex=False)]
+    if not mcd_f.empty:
+        mcd_f = mcd_f[mcd_f["VehicleNo"].str.contains(q_search, na=False, regex=False) | mcd_f["VendorName"].str.contains(q_search, na=False, regex=False) | mcd_f["Final_Route"].str.contains(q_search, na=False, regex=False) | mcd_f["Route_Pair"].str.contains(q_search, na=False, regex=False)]
 
 # Unified Hybrid Tables (Zero 0-bug for National LH!)
 uni_df = build_unified_vehicle_table(dly_f, mcd_f)
@@ -957,7 +1018,7 @@ with tab1:
         )
         st_mod = style_table(mod_piv, util_cols=["Util_Pct"], cpk_cols=["CPK"], fail_cols=["Fail_Vehs"], fmt_map={"Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}"})
         ev_mod = st.dataframe(st_mod, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
-        if ev_mod and ev_mod.selection.rows:
+        if ev_mod and ev_mod.selection.rows and ev_mod.selection.rows[0] < len(mod_piv):
             picked_mod = mod_piv.iloc[ev_mod.selection.rows[0]]["VehicleModel"]
             st.info(f"Vehicles under Model: {picked_mod}")
             st.dataframe(uni_df[uni_df["VehicleModel"] == picked_mod], width="stretch", hide_index=True, height=340)
@@ -994,7 +1055,7 @@ with tab2:
             fmt_map={"Rate": "₹{:,.0f}", "Total_Cost": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Wt": "{:,.0f}", "Total_Cap": "{:,.0f}"},
         )
         ev_vd = st.dataframe(st_vd, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
-        if ev_vd and ev_vd.selection.rows:
+        if ev_vd and ev_vd.selection.rows and ev_vd.selection.rows[0] < len(vd_show):
             row_v = vd_show.iloc[ev_vd.selection.rows[0]]
             picked_v = row_v["VehicleNo"]
             st.info(f"Raw History — {picked_v} ({row_v['Mode']})")
@@ -1016,7 +1077,7 @@ with tab3:
         t3_h2.download_button("Download Tab 3 Excel (.xlsx)", data=make_single_module_excel({"Rate_Disparity": (rdb_df, f"Same-Branch Rate Gaps ({filter_title})")}), file_name=f"Tab3_RateGaps_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
         st_r = style_table(rdb_df, saving_cols=["Est Monthly Saving (Rs)", "Rate Gap (Rs)"], fmt_map={"Min Rate (Rs)": "₹{:,.0f}", "Max Rate (Rs)": "₹{:,.0f}", "Rate Gap (Rs)": "₹{:,.0f}", "Est Monthly Saving (Rs)": "₹{:,.0f}"})
         ev_r = st.dataframe(st_r, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
-        if ev_r and ev_r.selection.rows:
+        if ev_r and ev_r.selection.rows and ev_r.selection.rows[0] < len(rdb_df):
             row_r = rdb_df.iloc[ev_r.selection.rows[0]]
             st.info(f"All Vehicles in {row_r['Branch']} | {row_r['Vehicle Model']} ({row_r['Cap (kg)']} kg, {row_r['Contract Type']})")
             sub_r = uni_df[(uni_df["Mode"] == "Day-wise") & (uni_df["VendorRO"] == row_r["RO"]) & (uni_df["VendorBranch"] == row_r["Branch"]) & (uni_df["VehicleModel"] == row_r["Vehicle Model"]) & (uni_df["Cap"].round(0).astype(int) == row_r["Cap (kg)"]) & (uni_df["ContractType"] == row_r["Contract Type"])].sort_values("Rate", ascending=False).copy()
@@ -1051,7 +1112,7 @@ with tab4:
         t4_h2.download_button("Download Tab 4 Excel (.xlsx)", data=make_single_module_excel({"Tripwise_Linehaul": (tw_df, f"Trip-wise Linehaul ({filter_title})")}), file_name=f"Tab4_Linehaul_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
         st_tw = style_table(tw_df, util_cols=["Util_Pct"], cpk_cols=["CPK"], status_cols=["Status"], fmt_map={"Total_Cost": "₹{:,.0f}", "Per_Trip_Cost": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Carried_Wt": "{:,.0f}", "Total_Cap": "{:,.0f}"})
         ev_tw = st.dataframe(st_tw, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
-        if ev_tw and ev_tw.selection.rows:
+        if ev_tw and ev_tw.selection.rows and ev_tw.selection.rows[0] < len(tw_df):
             r_tw = tw_df.iloc[ev_tw.selection.rows[0]]
             st.info(f"Raw MCD Trips — {r_tw['Direction']} ({r_tw['Cap_Int']} kg)")
             sub_tw = mcd_f[(mcd_f["Direction"] == r_tw["Direction"]) & (mcd_f["Cap"].round(0).astype(int) == r_tw["Cap_Int"]) & (mcd_f["Final_Type"] == r_tw["Final_Type"])][["Period", "Date", "VehicleNo", "Trip_Util_Pct", "Trip_CPK", "Cost", "Wt", "Cap", "Final_Route", "VendorName", "ContractType", "RefNumber"]]
