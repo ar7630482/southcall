@@ -465,7 +465,7 @@ def process_south_datasets(dly_list, det_list, rl_list, div30_vehicles=None):
 
 
 
-CACHE_SCHEMA_VER = "v5_bulletproof_south"
+CACHE_SCHEMA_VER = "v6_vp_audited"
 
 
 def ensure_south_schema(dly_s, mcd_s):
@@ -591,13 +591,26 @@ def build_unified_vehicle_table(dly_sub, mcd_sub, _v=CACHE_SCHEMA_VER):
                 MCDWt=("MCDWt", "sum"), OFDWt=("OFDWt", "sum"), PickupWt=("PickupWt", "sum"), ColoaderWt=("ColoaderWt", "sum"),
                 TotalWt=("TotalWt", "sum"), TotalCost=("Calc_Cost", "max"),
             ).reset_index()
+            # Sort by Period so "last" picks latest month's Primary_Type, Rate, Cap, Model if changed across 2 months
+            ded = ded.sort_values(["Period", "Date"])
             g1 = ded.groupby(
-                ["VendorRO", "VendorBranch", "VehicleNo", "VehicleModel", "LH_Group", "Primary_Type", "ContractType"],
+                ["VendorRO", "VendorBranch", "VehicleNo"],
                 dropna=False,
             ).agg(
-                Vendor=("Vendor", "first"), Cap=("Cap", "median"), Rate=("Rate", "median"),
-                Units=("Date", "nunique"), Total_Wt=("TotalWt", "sum"), Total_Cost=("TotalCost", "sum"),
-                MCD_Wt=("MCDWt", "sum"), OFD_Wt=("OFDWt", "sum"), Pickup_Wt=("PickupWt", "sum"), Coloader_Wt=("ColoaderWt", "sum"),
+                VehicleModel=("VehicleModel", "last"),
+                LH_Group=("LH_Group", "last"),
+                Primary_Type=("Primary_Type", "last"),
+                ContractType=("ContractType", "last"),
+                Vendor=("Vendor", "last"),
+                Cap=("Cap", "median"),
+                Rate=("Rate", "last"),
+                Units=("Date", "nunique"),
+                Total_Wt=("TotalWt", "sum"),
+                Total_Cost=("TotalCost", "sum"),
+                MCD_Wt=("MCDWt", "sum"),
+                OFD_Wt=("OFDWt", "sum"),
+                Pickup_Wt=("PickupWt", "sum"),
+                Coloader_Wt=("ColoaderWt", "sum"),
             ).reset_index()
             g1["Total_Cap"] = g1["Cap"] * g1["Units"]
             g1["Mode"] = "Day-wise"
@@ -606,8 +619,9 @@ def build_unified_vehicle_table(dly_sub, mcd_sub, _v=CACHE_SCHEMA_VER):
     # Part 2: Trip-wise (National LH, Zonal LH, and Fixed Per Trip Regional/Feeder) from mcd_sub
     if mcd_sub is not None and not mcd_sub.empty:
         tw = mcd_sub[
-            mcd_sub["Final_Type"].isin(["National LH", "Zonal LH"])
-            | (mcd_sub["ContractType"].str.upper() == "FIXED PER TRIP")
+            (mcd_sub["Final_Type"].isin(["National LH", "Zonal LH"]) | (mcd_sub["ContractType"].str.upper() == "FIXED PER TRIP"))
+            & (mcd_sub["Cost"] > 0)
+            & (mcd_sub["Cap"] > 0)
         ].copy()
         if not tw.empty:
             tw["VehicleModel"] = tw["Cap"].round(0).astype(int).astype(str) + " kg (" + tw["Final_Type"].astype(str) + ")"
@@ -653,6 +667,11 @@ def build_rate_disparity_table(uni_df, _v=CACHE_SCHEMA_VER):
     dw = uni_df[uni_df["Mode"] == "Day-wise"].copy()
     if dw.empty:
         return pd.DataFrame()
+    # Exclude obvious ERP rate typos (e.g. Fixed Per Month < Rs.15,000 for >=500kg vehicle like Thiruvalla Rs.2,000)
+    is_erp_typo = dw["ContractType"].str.upper().eq("FIXED PER MONTH") & (dw["Cap"] >= 500) & (dw["Rate"] < 15000)
+    dw = dw[~is_erp_typo].copy()
+    if dw.empty:
+        return pd.DataFrame()
     rows = []
     for (ro, br, mod, cap, ct), grp in dw.groupby(["VendorRO", "VendorBranch", "VehicleModel", "Cap", "ContractType"]):
         if len(grp) < 2:
@@ -666,7 +685,7 @@ def build_rate_disparity_table(uni_df, _v=CACHE_SCHEMA_VER):
             min_ven = ", ".join(sorted(set(grp[grp["Rate"] == mn]["Vendor"].dropna().astype(str)))[:2])
             max_ven = ", ".join(sorted(set(grp[grp["Rate"] == mx]["Vendor"].dropna().astype(str)))[:2])
             costly_v = ", ".join(above.sort_values("Rate", ascending=False)["VehicleNo"].head(4).tolist())
-            note = "Check ERP rate entry (very low min rate)" if ("Month" in str(ct) and mn < 15000) else f"Align {len(above)} costly vehicle(s) to Rs.{mn:,.0f}"
+            note = f"Verify if Rs.{mn:,.0f} is part-time/half-day rate before aligning {len(above)} veh(s)" if ("Month" in str(ct) and mn < 20000) else f"Align {len(above)} costly vehicle(s) to Rs.{mn:,.0f}"
             rows.append({
                 "RO": ro, "Branch": br, "Vehicle Model": mod,
                 "Est Monthly Saving (Rs)": int(round(est_sav)), "Rate Gap (Rs)": int(round(mx - mn)),
@@ -684,7 +703,7 @@ def build_rate_disparity_table(uni_df, _v=CACHE_SCHEMA_VER):
 def build_tripwise_pair_table(mcd_sub, _v=CACHE_SCHEMA_VER):
     if mcd_sub is None or mcd_sub.empty:
         return pd.DataFrame()
-    tw = mcd_sub[mcd_sub["Final_Type"].isin(["National LH", "Zonal LH"]) | (mcd_sub["ContractType"].str.upper() == "FIXED PER TRIP")].copy()
+    tw = mcd_sub[(mcd_sub["Final_Type"].isin(["National LH", "Zonal LH"]) | (mcd_sub["ContractType"].str.upper() == "FIXED PER TRIP")) & (mcd_sub["Cost"] > 0) & (mcd_sub["Cap"] > 0)].copy()
     if tw.empty:
         return pd.DataFrame()
     tw["Cap_Int"] = tw["Cap"].round(0).astype(int)
@@ -851,8 +870,8 @@ handoff_df = dly_f[dly_f["Missing_Contract"]].sort_values("TotalWt", ascending=F
 k1, k2, k3, k4, k5, k6 = st.columns(6)
 tot_v = int(uni_df["VehicleNo"].nunique()) if not uni_df.empty else 0
 tot_ven = int(uni_df["Vendor"].nunique()) if not uni_df.empty else 0
-crit_v = int((uni_df["Util_Pct"] < 35.0).sum()) if not uni_df.empty else 0
-low_v = int((uni_df["Util_Pct"] < 60.0).sum()) if not uni_df.empty else 0
+crit_v = int(uni_df.loc[uni_df["Util_Pct"] < 35.0, "VehicleNo"].nunique()) if not uni_df.empty else 0
+low_v = int(uni_df.loc[uni_df["Util_Pct"] < 60.0, "VehicleNo"].nunique()) if not uni_df.empty else 0
 h_util = (uni_df["Total_Wt"].sum() / uni_df["Total_Cap"].sum() * 100.0) if (not uni_df.empty and uni_df["Total_Cap"].sum() > 0) else 0.0
 h_cpk = (uni_df["Total_Cost"].sum() / uni_df["Total_Wt"].sum()) if (not uni_df.empty and uni_df["Total_Wt"].sum() > 0) else 0.0
 sav_tot = int(rdb_df["Est Monthly Saving (Rs)"].sum()) if not rdb_df.empty else 0
