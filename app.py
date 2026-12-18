@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import zipfile
 import datetime
 import lxml.etree as ET
@@ -283,6 +284,33 @@ def _write_styled_sheet_2013(writer, df_in, sheet_name, title_txt):
     ws.set_landscape()
     ws.fit_to_pages(1, 0)
     ws.repeat_rows(1)
+
+
+
+def build_filter_meta(sel_period, sel_ro, sel_branch, sel_lh, sel_model, q_search):
+    parts_lbl = [sel_period]
+    parts_tag = ["P1" if "Oct" in sel_period else ("P2" if "Nov" in sel_period else "2M")]
+    if sel_ro != "ALL SOUTH":
+        parts_lbl.append(f"RO: {sel_ro}")
+        parts_tag.append(sel_ro)
+    else:
+        parts_tag.append("ALL_SOUTH")
+    if sel_branch != "ALL BRANCHES":
+        b_short = sel_branch.split("-")[0].strip()
+        parts_lbl.append(f"Branch: {b_short}")
+        parts_tag.append(b_short)
+    if sel_lh != "ALL":
+        parts_lbl.append(f"LH: {sel_lh}")
+        parts_tag.append(sel_lh)
+    if sel_model != "ALL MODELS":
+        m_short = re.sub(r"[^A-Za-z0-9]+", "_", sel_model).strip("_")[:18]
+        parts_lbl.append(f"Model: {sel_model}")
+        parts_tag.append(m_short)
+    if q_search:
+        q_short = re.sub(r"[^A-Za-z0-9]+", "_", q_search).strip("_")[:15]
+        parts_lbl.append(f"Search: {q_search}")
+        parts_tag.append(f"Q_{q_short}")
+    return " | ".join(parts_lbl), "_".join(parts_tag)
 
 
 def make_single_module_excel(sheets_dict):
@@ -775,6 +803,91 @@ k4.metric("Overall Util %", f"{h_util:.1f}%")
 k5.metric("Overall CPK", f"₹{h_cpk:.2f}/kg")
 k6.metric("Rate Gap Saving", f"₹{sav_tot/1e5:.2f} L/mo")
 
+filter_title, filter_tag = build_filter_meta(sel_period, sel_ro, sel_branch, sel_lh, sel_model, q_search)
+filter_sig = (sel_period, sel_ro, sel_branch, sel_lh, sel_model, q_search)
+
+# Build Summary Tables once (100% synced with active filters!)
+if not uni_df.empty:
+    ov_ro = uni_df.groupby("VendorRO").agg(
+        Total_Vehs=("VehicleNo", "nunique"),
+        Critical_35=("Util_Pct", lambda s: int((s < 35.0).sum())),
+        Low_60=("Util_Pct", lambda s: int((s < 60.0).sum())),
+        Watch_60_80=("Util_Pct", lambda s: int(((s >= 60.0) & (s < 80.0)).sum())),
+        Good_80=("Util_Pct", lambda s: int((s >= 80.0).sum())),
+        High_CPK_5=("CPK", lambda s: int((s > 5.0).sum())),
+        Total_Wt=("Total_Wt", "sum"),
+        Total_Cap=("Total_Cap", "sum"),
+        Total_Cost=("Total_Cost", "sum"),
+    ).reset_index()
+    ov_ro["Util_Pct"] = np.where(ov_ro["Total_Cap"] > 0, (ov_ro["Total_Wt"] / ov_ro["Total_Cap"] * 100.0).round(1), 0.0)
+    ov_ro["CPK"] = np.where(ov_ro["Total_Wt"] > 0, (ov_ro["Total_Cost"] / ov_ro["Total_Wt"]).round(2), 0.0)
+    if not rdb_df.empty:
+        rsav = rdb_df.groupby("RO")["Est Monthly Saving (Rs)"].sum().reset_index().rename(columns={"RO": "VendorRO", "Est Monthly Saving (Rs)": "Rate_Gap_Saving"})
+        ov_ro = ov_ro.merge(rsav, on="VendorRO", how="left")
+        ov_ro["Rate_Gap_Saving"] = ov_ro["Rate_Gap_Saving"].fillna(0).astype(int)
+    else:
+        ov_ro["Rate_Gap_Saving"] = 0
+    ov_ro = ov_ro[["VendorRO", "Util_Pct", "CPK", "Critical_35", "Low_60", "High_CPK_5", "Good_80", "Total_Vehs", "Total_Cost", "Rate_Gap_Saving"]].sort_values("Util_Pct").reset_index(drop=True)
+
+    ov_lh = uni_df.groupby("LH_Group").agg(
+        Total_Vehs=("VehicleNo", "nunique"),
+        Critical_35=("Util_Pct", lambda s: int((s < 35.0).sum())),
+        Low_60=("Util_Pct", lambda s: int((s < 60.0).sum())),
+        High_CPK_5=("CPK", lambda s: int((s > 5.0).sum())),
+        Total_Wt=("Total_Wt", "sum"),
+        Total_Cap=("Total_Cap", "sum"),
+        Total_Cost=("Total_Cost", "sum"),
+    ).reset_index()
+    ov_lh["Util_Pct"] = np.where(ov_lh["Total_Cap"] > 0, (ov_lh["Total_Wt"] / ov_lh["Total_Cap"] * 100.0).round(1), 0.0)
+    ov_lh["CPK"] = np.where(ov_lh["Total_Wt"] > 0, (ov_lh["Total_Cost"] / ov_lh["Total_Wt"]).round(2), 0.0)
+    ov_lh = ov_lh[["LH_Group", "Util_Pct", "CPK", "Critical_35", "Low_60", "High_CPK_5", "Total_Vehs", "Total_Cost"]].sort_values("Util_Pct").reset_index(drop=True)
+
+    mod_piv = uni_df.pivot_table(index="VehicleModel", columns="VendorRO", values="VehicleNo", aggfunc="nunique", fill_value=0)
+    ro_cols_present = [c for c in SOUTH_ROS if c in mod_piv.columns]
+    mu = uni_df.groupby("VehicleModel").agg(
+        Total_Vehicles=("VehicleNo", "nunique"),
+        Unique_Vendors=("Vendor", "nunique"),
+        Fail_Vehs=("Util_Pct", lambda s: int((s < 60.0).sum())),
+        W=("Total_Wt", "sum"), C=("Total_Cap", "sum"), Cost=("Total_Cost", "sum"),
+    )
+    mod_piv["Util_Pct"] = np.where(mu["C"] > 0, (mu["W"] / mu["C"] * 100.0).round(1), 0.0)
+    mod_piv["CPK"] = np.where(mu["W"] > 0, (mu["Cost"] / mu["W"]).round(2), 0.0)
+    mod_piv["Fail_Vehs"] = mu["Fail_Vehs"].astype(int)
+    mod_piv["Total_Vehicles"] = mu["Total_Vehicles"].astype(int)
+    mod_piv["Unique_Vendors"] = mu["Unique_Vendors"].astype(int)
+    mod_piv = mod_piv.reset_index()[["VehicleModel", "Util_Pct", "CPK", "Fail_Vehs", "Total_Vehicles", "Unique_Vendors"] + ro_cols_present]
+    mod_piv = mod_piv.sort_values(["Fail_Vehs", "Util_Pct"], ascending=[False, True]).reset_index(drop=True)
+else:
+    ov_ro = pd.DataFrame()
+    ov_lh = pd.DataFrame()
+    mod_piv = pd.DataFrame()
+
+# Always-fresh Filtered Full Excel bytes (cached strictly by active filter_sig — NEVER stale!)
+if st.session_state.get("_cached_full_sig") != filter_sig:
+    st.session_state["_cached_full_xl"] = make_single_module_excel({
+        "0_RO_Health_Summary": (ov_ro, f"RO Health Summary ({filter_title})"),
+        "0B_LH_Summary": (ov_lh, f"LH-Wise Summary ({filter_title})"),
+        "1_Model_Summary": (mod_piv, f"Vehicle Model Summary ({filter_title})"),
+        "2_All_Vehicles": (uni_df, f"All Filtered Vehicles ({filter_title})"),
+        "3_Rate_Gaps": (rdb_df, f"Same-Branch Rate Gaps ({filter_title})"),
+        "4_Tripwise_LH": (tw_df, f"Trip-wise Linehaul ({filter_title})"),
+        "5_Missing_Contracts": (handoff_df, f"Missing ERP Contracts ({filter_title})"),
+    })
+    st.session_state["_cached_full_sig"] = filter_sig
+
+# Active Filter Strip + 1-Click Filtered Full Excel Download
+af_c1, af_c2 = st.columns([4.3, 1.7])
+af_c1.caption(f"Active Filter: **{filter_title}**")
+af_c2.download_button(
+    "Download Active Filter Excel (.xlsx)",
+    data=st.session_state["_cached_full_xl"],
+    file_name=f"South_Filtered_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    type="primary",
+    width="stretch",
+    key="top_filtered_full_dl",
+)
+
 tab0, tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
     "0. Overall Summary",
     "1. Fleet & Model Counts",
@@ -792,49 +905,15 @@ with tab0:
     if uni_df.empty:
         st.info("No vehicles match the active filters.")
     else:
-        ov_ro = uni_df.groupby("VendorRO").agg(
-            Total_Vehs=("VehicleNo", "nunique"),
-            Critical_35=("Util_Pct", lambda s: int((s < 35.0).sum())),
-            Low_60=("Util_Pct", lambda s: int((s < 60.0).sum())),
-            Watch_60_80=("Util_Pct", lambda s: int(((s >= 60.0) & (s < 80.0)).sum())),
-            Good_80=("Util_Pct", lambda s: int((s >= 80.0).sum())),
-            High_CPK_5=("CPK", lambda s: int((s > 5.0).sum())),
-            Total_Wt=("Total_Wt", "sum"),
-            Total_Cap=("Total_Cap", "sum"),
-            Total_Cost=("Total_Cost", "sum"),
-        ).reset_index()
-        ov_ro["Util_Pct"] = np.where(ov_ro["Total_Cap"] > 0, (ov_ro["Total_Wt"] / ov_ro["Total_Cap"] * 100.0).round(1), 0.0)
-        ov_ro["CPK"] = np.where(ov_ro["Total_Wt"] > 0, (ov_ro["Total_Cost"] / ov_ro["Total_Wt"]).round(2), 0.0)
-        if not rdb_df.empty:
-            rsav = rdb_df.groupby("RO")["Est Monthly Saving (Rs)"].sum().reset_index().rename(columns={"RO": "VendorRO", "Est Monthly Saving (Rs)": "Rate_Gap_Saving"})
-            ov_ro = ov_ro.merge(rsav, on="VendorRO", how="left")
-            ov_ro["Rate_Gap_Saving"] = ov_ro["Rate_Gap_Saving"].fillna(0).astype(int)
-        else:
-            ov_ro["Rate_Gap_Saving"] = 0
-        ov_ro = ov_ro[["VendorRO", "Util_Pct", "CPK", "Critical_35", "Low_60", "High_CPK_5", "Good_80", "Total_Vehs", "Total_Cost", "Rate_Gap_Saving"]].sort_values("Util_Pct").reset_index(drop=True)
-
-        ov_lh = uni_df.groupby("LH_Group").agg(
-            Total_Vehs=("VehicleNo", "nunique"),
-            Critical_35=("Util_Pct", lambda s: int((s < 35.0).sum())),
-            Low_60=("Util_Pct", lambda s: int((s < 60.0).sum())),
-            High_CPK_5=("CPK", lambda s: int((s > 5.0).sum())),
-            Total_Wt=("Total_Wt", "sum"),
-            Total_Cap=("Total_Cap", "sum"),
-            Total_Cost=("Total_Cost", "sum"),
-        ).reset_index()
-        ov_lh["Util_Pct"] = np.where(ov_lh["Total_Cap"] > 0, (ov_lh["Total_Wt"] / ov_lh["Total_Cap"] * 100.0).round(1), 0.0)
-        ov_lh["CPK"] = np.where(ov_lh["Total_Wt"] > 0, (ov_lh["Total_Cost"] / ov_lh["Total_Wt"]).round(2), 0.0)
-        ov_lh = ov_lh[["LH_Group", "Util_Pct", "CPK", "Critical_35", "Low_60", "High_CPK_5", "Total_Vehs", "Total_Cost"]].sort_values("Util_Pct").reset_index(drop=True)
-
         t0_h1, t0_h2 = st.columns([4.5, 1.5])
         t0_h1.subheader("RO-wise Health Matrix (Critical / Low / High CPK / Saving)")
         t0_h2.download_button(
-            "Download Overall Excel (.xlsx)",
+            "Download Tab 0 Excel (.xlsx)",
             data=make_single_module_excel({
-                "RO_Health_Matrix": (ov_ro, f"South RO Health Matrix ({sel_period})"),
-                "LH_Group_Summary": (ov_lh, f"LH-Wise Summary ({sel_period})"),
+                "RO_Health_Matrix": (ov_ro, f"South RO Health Matrix ({filter_title})"),
+                "LH_Group_Summary": (ov_lh, f"LH-Wise Summary ({filter_title})"),
             }),
-            file_name=f"Tab0_Overall_Summary_{datetime.date.today():%d_%b_%Y}.xlsx",
+            file_name=f"Tab0_Overall_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch",
         )
         st_ov_ro = style_table(
@@ -868,28 +947,12 @@ with tab1:
     if uni_df.empty:
         st.info("No records match the active filters.")
     else:
-        mod_piv = uni_df.pivot_table(index="VehicleModel", columns="VendorRO", values="VehicleNo", aggfunc="nunique", fill_value=0)
-        ro_cols_present = [c for c in SOUTH_ROS if c in mod_piv.columns]
-        mu = uni_df.groupby("VehicleModel").agg(
-            Total_Vehicles=("VehicleNo", "nunique"),
-            Unique_Vendors=("Vendor", "nunique"),
-            Fail_Vehs=("Util_Pct", lambda s: int((s < 60.0).sum())),
-            W=("Total_Wt", "sum"), C=("Total_Cap", "sum"), Cost=("Total_Cost", "sum"),
-        )
-        mod_piv["Util_Pct"] = np.where(mu["C"] > 0, (mu["W"] / mu["C"] * 100.0).round(1), 0.0)
-        mod_piv["CPK"] = np.where(mu["W"] > 0, (mu["Cost"] / mu["W"]).round(2), 0.0)
-        mod_piv["Fail_Vehs"] = mu["Fail_Vehs"].astype(int)
-        mod_piv["Total_Vehicles"] = mu["Total_Vehicles"].astype(int)
-        mod_piv["Unique_Vendors"] = mu["Unique_Vendors"].astype(int)
-        mod_piv = mod_piv.reset_index()[["VehicleModel", "Util_Pct", "CPK", "Fail_Vehs", "Total_Vehicles", "Unique_Vendors"] + ro_cols_present]
-        mod_piv = mod_piv.sort_values(["Fail_Vehs", "Util_Pct"], ascending=[False, True]).reset_index(drop=True)
-
         t1_h1, t1_h2 = st.columns([4.5, 1.5])
         t1_h1.subheader("Vehicle Model-wise Summary (Includes National/Zonal & Day-wise)")
         t1_h2.download_button(
             "Download Tab 1 Excel (.xlsx)",
-            data=make_single_module_excel({"Model_Summary": (mod_piv, f"Vehicle Model Summary ({sel_period})")}),
-            file_name=f"Tab1_Model_Summary_{datetime.date.today():%d_%b_%Y}.xlsx",
+            data=make_single_module_excel({"Model_Summary": (mod_piv, f"Vehicle Model Summary ({filter_title})")}),
+            file_name=f"Tab1_Model_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch",
         )
         st_mod = style_table(mod_piv, util_cols=["Util_Pct"], cpk_cols=["CPK"], fail_cols=["Fail_Vehs"], fmt_map={"Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}"})
@@ -914,10 +977,13 @@ with tab2:
         if cpk_only and "CPK" in vd_show.columns:
             vd_show = vd_show[vd_show["CPK"] > 5.0]
 
+    t2_extra = f" | Status: {status_pick}" if status_pick != "ALL" else ""
+    t2_extra += " | CPK > Rs.5" if cpk_only else ""
+    t2_tag = filter_tag + (f"_{status_pick.split()[0]}" if status_pick != "ALL" else "") + ("_HighCPK" if cpk_only else "")
     f3.download_button(
         "Download Tab 2 Excel (.xlsx)",
-        data=make_single_module_excel({"Vehicles_Util_CPK": (vd_show, f"Vehicle Utilization & CPK ({sel_period})")}),
-        file_name=f"Tab2_Low_Util_CPK_{datetime.date.today():%d_%b_%Y}.xlsx",
+        data=make_single_module_excel({"Vehicles_Util_CPK": (vd_show, f"Vehicle Utilization & CPK ({filter_title}{t2_extra})")}),
+        file_name=f"Tab2_Vehicles_{t2_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch",
     )
     if vd_show.empty:
@@ -947,7 +1013,7 @@ with tab3:
     if rdb_df.empty:
         st.success("No same-branch rate differences found in active filter.")
     else:
-        t3_h2.download_button("Download Tab 3 Excel (.xlsx)", data=make_single_module_excel({"Rate_Disparity": (rdb_df, f"Same-Branch Rate Gaps ({sel_period})")}), file_name=f"Tab3_Rate_Disparity_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
+        t3_h2.download_button("Download Tab 3 Excel (.xlsx)", data=make_single_module_excel({"Rate_Disparity": (rdb_df, f"Same-Branch Rate Gaps ({filter_title})")}), file_name=f"Tab3_RateGaps_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
         st_r = style_table(rdb_df, saving_cols=["Est Monthly Saving (Rs)", "Rate Gap (Rs)"], fmt_map={"Min Rate (Rs)": "₹{:,.0f}", "Max Rate (Rs)": "₹{:,.0f}", "Rate Gap (Rs)": "₹{:,.0f}", "Est Monthly Saving (Rs)": "₹{:,.0f}"})
         ev_r = st.dataframe(st_r, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
         if ev_r and ev_r.selection.rows:
@@ -965,6 +1031,13 @@ with tab3:
                 fmt_map={"Rate": "₹{:,.0f}", "Total_Cost": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Wt": "{:,.0f}", "Total_Cap": "{:,.0f}"},
             )
             st.dataframe(st_sub_r, width="stretch", hide_index=True)
+            st.download_button(
+                f"Download {row_r['Branch'].split('-')[0].strip()} {row_r['Vehicle Model']} List (.xlsx)",
+                data=make_single_module_excel({"Branch_Vehicles": (sub_r, f"{row_r['Branch']} | {row_r['Vehicle Model']} ({filter_title})")}),
+                file_name=f"RateGap_{row_r['RO']}_{row_r['Branch'].split('-')[0].strip()}_{datetime.date.today():%d_%b_%Y}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="dl_t3_drill",
+            )
 
 # ------------------------------------------------------------------
 # TAB 4: TRIP-WISE LINEHAUL (NATIONAL, ZONAL, FIXED-PER-TRIP REGIONAL)
@@ -975,7 +1048,7 @@ with tab4:
     if tw_df.empty:
         st.info("No trip-wise linehaul records in active filter.")
     else:
-        t4_h2.download_button("Download Tab 4 Excel (.xlsx)", data=make_single_module_excel({"Tripwise_Linehaul": (tw_df, f"Trip-wise Linehaul ({sel_period})")}), file_name=f"Tab4_Tripwise_Linehaul_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
+        t4_h2.download_button("Download Tab 4 Excel (.xlsx)", data=make_single_module_excel({"Tripwise_Linehaul": (tw_df, f"Trip-wise Linehaul ({filter_title})")}), file_name=f"Tab4_Linehaul_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
         st_tw = style_table(tw_df, util_cols=["Util_Pct"], cpk_cols=["CPK"], status_cols=["Status"], fmt_map={"Total_Cost": "₹{:,.0f}", "Per_Trip_Cost": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Carried_Wt": "{:,.0f}", "Total_Cap": "{:,.0f}"})
         ev_tw = st.dataframe(st_tw, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
         if ev_tw and ev_tw.selection.rows:
@@ -993,7 +1066,7 @@ with tab5:
     if handoff_df.empty:
         st.success("Zero missing ERP contracts in active filter!")
     else:
-        t5_h2.download_button("Download Tab 5 Excel (.xlsx)", data=make_single_module_excel({"Missing_Contracts": (handoff_df, f"Missing ERP Contracts ({sel_period})")}), file_name=f"Tab5_Missing_Contracts_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
+        t5_h2.download_button("Download Tab 5 Excel (.xlsx)", data=make_single_module_excel({"Missing_Contracts": (handoff_df, f"Missing ERP Contracts ({filter_title})")}), file_name=f"Tab5_Missing_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
         st.warning(f"{handoff_df['VehicleNo'].nunique()} vehicle(s) across {len(handoff_df)} day(s) have blank ContractType, Capacity, or Rate in ERP.")
         st.dataframe(handoff_df, width="stretch", hide_index=True, height=tbl_h)
 
@@ -1002,26 +1075,21 @@ with tab5:
 # ------------------------------------------------------------------
 with tab6:
     st.subheader("5 PM Call Notes (Hindi — Padh Kar Bolne Ke Liye) & Full Excel")
-    hindi_notes = generate_hindi_call_notes(uni_df, rdb_df, handoff_df, sel_period)
+    hindi_notes = generate_hindi_call_notes(uni_df, rdb_df, handoff_df, filter_title)
     st.text_area("Hindi Spoken Call Notes:", value=hindi_notes, height=380)
     c_dl1, c_dl2 = st.columns(2)
     c_dl1.download_button(
         "Download Hindi Call Notes (.txt)",
         data=hindi_notes.encode("utf-8"),
-        file_name=f"South_Zone_Hindi_Call_Notes_{datetime.date.today():%d_%b_%Y}.txt",
+        file_name=f"Hindi_Notes_{filter_tag}_{datetime.date.today():%d_%b_%Y}.txt",
         mime="text/plain", width="stretch",
     )
-    if c_dl2.button("Prepare Filtered Full Excel (.xlsx)", type="primary", width="stretch"):
-        st.session_state["_filt_full_xl"] = make_single_module_excel({
-            "1_All_Vehicles": (uni_df, f"All Vehicles ({sel_period})"),
-            "2_Rate_Disparity": (rdb_df, f"Same-Branch Rate Gaps ({sel_period})"),
-            "3_Tripwise_Linehaul": (tw_df, f"Trip-wise Linehaul ({sel_period})"),
-            "4_Missing_Contracts": (handoff_df, f"Missing ERP Contracts ({sel_period})"),
-        })
-    if "_filt_full_xl" in st.session_state:
-        st.download_button(
-            "Download Filtered Full Excel (.xlsx)",
-            data=st.session_state["_filt_full_xl"],
-            file_name=f"South_Zone_Filtered_Report_{datetime.date.today():%d_%b_%Y}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch",
-        )
+    c_dl2.download_button(
+        "Download Active Filter Full Excel (.xlsx)",
+        data=st.session_state["_cached_full_xl"],
+        file_name=f"South_Filtered_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        type="primary",
+        width="stretch",
+        key="tab6_filtered_full_dl",
+    )
