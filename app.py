@@ -263,7 +263,7 @@ def style_table(df, util_cols=None, cpk_cols=None, status_cols=None, saving_cols
             elif any(k in cl for k in ("cost", "rate", "saving", "gap")):
                 auto_fmt[col] = "₹{:,.0f}"
             else:
-                auto_fmt[col] = "{:,.0f}"
+                auto_fmt[col] = "{:.1f}" if "avg days" in cl else "{:,.0f}"
     if fmt_map:
         for k, v in fmt_map.items():
             if k in df.columns:
@@ -1096,7 +1096,7 @@ BUCKET_LABELS = [
 ]
 STUCK_BUCKETS = ["Draft", "Cost Control Pending", "Finance Pending", "Finance Hold"]
 EXCLUDED_STATUSES = {"CANCELLED", "DECLINED", "FAILED"}
-CACHE_VER = "pay_v2_highlights_fixed"
+CACHE_VER = "pay_v3_upper_filters_ageing"
 
 # Default RO -> Zone mapping (used when Ro & Branch list is not present)
 RO_ZONE_FALLBACK = {
@@ -1403,6 +1403,12 @@ def style_pay_df(df, status_cols=None, days_cols=None):
     # Auto-highlight Payment Summary failure/stuck columns cleanly
     if "Stuck Bills" in df.columns:
         styler = styler.map(lambda v: _style_pay_stuck_num(v, 20, 5), subset=["Stuck Bills"])
+    if "30+ Days" in df.columns:
+        styler = styler.map(lambda v: _style_pay_stuck_num(v, 10, 1), subset=["30+ Days"])
+    if "Avg Days" in df.columns:
+        styler = styler.map(lambda v: _style_days(v), subset=["Avg Days"])
+    if "Max Days" in df.columns:
+        styler = styler.map(lambda v: _style_days(v), subset=["Max Days"])
     if "Payment Pending / Paid" in df.columns:
         styler = styler.map(_style_pay_paid_pct, subset=["Payment Pending / Paid"])
     for cc in ["Draft", "Finance Hold"]:
@@ -1426,7 +1432,7 @@ def style_pay_df(df, status_cols=None, days_cols=None):
             if any(k in cl for k in ("amount", "payable", "balance", "spend", "value")):
                 auto_fmt[col] = "₹{:,.0f}"
             else:
-                auto_fmt[col] = "{:,.0f}"
+                auto_fmt[col] = "{:.1f}" if "avg days" in cl else "{:,.0f}"
     if auto_fmt:
         styler = styler.format(auto_fmt, na_rep="-")
     return styler
@@ -1465,7 +1471,7 @@ def render_pay_html_table(df, height=380, status_cols=None, days_cols=None, fail
                 disp = "-"
             elif isinstance(val, (int, float, np.integer, np.floating)) and not isinstance(val, bool):
                 fv = float(val)
-                disp = f"₹{fv:,.0f}" if any(k in cl for k in ("amount", "payable", "balance", "value")) else f"{fv:,.0f}"
+                disp = f"₹{fv:,.0f}" if any(k in cl for k in ("amount", "payable", "balance", "value")) else (f"{fv:.1f}" if "avg days" in cl else f"{fv:,.0f}")
             else:
                 disp = str(val)
             tds.append(f'<td style="{st_css}">{_html.escape(disp)}</td>' if st_css else f"<td>{_html.escape(disp)}</td>")
@@ -2164,9 +2170,12 @@ def render_payment_status_module():
     )
 
     # ------------------------------------------------------------------
-    # TOP CASCADING FILTER BAR
+    # TOP CASCADING FILTER BAR (INCLUDES BUCKET & AGING DAYS FILTER)
     # ------------------------------------------------------------------
-    fc1, fc2, fc3, fc4, fc5, fc6 = st.columns([0.9, 0.95, 1.15, 1.15, 1.35, 1.1])
+    if "pay_top_bucket" not in st.session_state:
+        st.session_state["pay_top_bucket"] = "ALL BUCKETS"
+
+    fc1, fc2, fc3, fc4, fc5, fc6, fc7 = st.columns([0.82, 0.85, 1.0, 1.28, 0.95, 1.22, 1.0])
     zone_opts = ["ALL ZONES"] + sorted([z for z in df_pay_all["Zone"].unique() if z])
     sel_zone = fc1.selectbox("Zone", zone_opts, index=0, key="pay_sel_zone")
 
@@ -2177,12 +2186,39 @@ def render_payment_status_module():
     month_opts = ["ALL MONTHS"] + _sort_months_desc([m for m in _tmp_r["Invoice Month"].unique() if m and m != "Unknown"])
     sel_month = fc3.selectbox("Invoice Month", month_opts, index=0, key="pay_sel_month")
 
-    sel_bkt = fc4.selectbox("Payment Bucket", ["ALL BUCKETS"] + BUCKET_LABELS, index=0, key="pay_sel_bkt")
+    bkt_opts = ["ALL BUCKETS"] + BUCKET_LABELS
+    cur_b_idx = bkt_opts.index(st.session_state["pay_top_bucket"]) if st.session_state["pay_top_bucket"] in bkt_opts else 0
+    sel_bkt = fc4.selectbox("Payment Bucket", bkt_opts, index=cur_b_idx, key="pay_sel_bkt")
+    st.session_state["pay_top_bucket"] = sel_bkt
+
+    aging_opts = ["ALL AGING", "30+ Days (Critical)", "16-30 Days", "8-15 Days", "0-7 Days", "Paid"]
+    sel_aging = fc5.selectbox("Ageing / Days", aging_opts, index=0, key="pay_sel_aging")
 
     cat_opts = ["ALL CATEGORIES"] + sorted([c for c in _tmp_r["Category"].unique() if c])
-    sel_cat = fc5.selectbox("Category", cat_opts, index=0, key="pay_sel_cat")
+    sel_cat = fc6.selectbox("Category", cat_opts, index=0, key="pay_sel_cat")
 
-    q_search = fc6.text_input("Search", placeholder="Bill / Vendor / Veh / Uploader", key="pay_q_search").strip().upper()
+    q_search = fc7.text_input("Search", placeholder="Bill / Vendor / Veh", key="pay_q_search").strip().upper()
+
+    # Quick 1-Click Upper Bucket Filter Pills (Payment Pending / Paid, Draft, Cost Control Pending, Finance Pending, Finance Hold)
+    pill_cols = st.columns([1.45, 0.9, 1.35, 1.15, 1.1, 0.85])
+    pill_specs = [
+        ("ALL BUCKETS", "All Active"),
+        ("Payment Pending / Paid", "Pending / Paid"),
+        ("Draft", "Draft"),
+        ("Cost Control Pending", "Cost Control"),
+        ("Finance Pending", "Finance Pending"),
+        ("Finance Hold", "Finance Hold"),
+    ]
+    for pc_i, (p_val, p_lbl) in enumerate(pill_specs):
+        if pill_cols[pc_i].button(
+            p_lbl,
+            type="primary" if sel_bkt == p_val else "secondary",
+            width="stretch",
+            key=f"pay_pill_{pc_i}",
+        ):
+            st.session_state["pay_top_bucket"] = p_val
+            st.session_state["pay_sel_bkt"] = p_val
+            st.rerun()
 
     # Apply Filters
     df_f = df_pay_all.copy()
@@ -2194,6 +2230,8 @@ def render_payment_status_module():
         df_f = df_f[df_f["Invoice Month"] == sel_month]
     if sel_bkt != "ALL BUCKETS":
         df_f = df_f[df_f["Payment Group"] == sel_bkt]
+    if sel_aging != "ALL AGING":
+        df_f = df_f[df_f["Aging Bucket"] == sel_aging]
     if sel_cat != "ALL CATEGORIES":
         df_f = df_f[df_f["Category"] == sel_cat]
     if q_search:
@@ -2214,11 +2252,12 @@ def render_payment_status_module():
     # Active filter metadata
     f_parts = [sel_zone, sel_ro, sel_month]
     if sel_bkt != "ALL BUCKETS": f_parts.append(sel_bkt)
+    if sel_aging != "ALL AGING": f_parts.append(sel_aging)
     if sel_cat != "ALL CATEGORIES": f_parts.append(sel_cat[:24])
     if q_search: f_parts.append(f"Q:{q_search}")
     filter_title = " | ".join(f_parts)
     filter_tag = re.sub(r"[^A-Za-z0-9]+", "_", "_".join(f_parts[:4])).strip("_")[:35]
-    filter_sig = (sel_zone, sel_ro, sel_month, sel_bkt, sel_cat, q_search)
+    filter_sig = (sel_zone, sel_ro, sel_month, sel_bkt, sel_aging, sel_cat, q_search)
 
     # ------------------------------------------------------------------
     # TOP 5-BUCKET EXECUTIVE KPI STRIP
@@ -2235,6 +2274,20 @@ def render_payment_status_module():
     k4.metric("Cost Control Pending", f"{bkt_cnts.get('Cost Control Pending', 0):,}", delta=f"₹{bkt_amts.get('Cost Control Pending', 0)/1e5:.1f} L", delta_color="off")
     k5.metric("Finance Pending", f"{bkt_cnts.get('Finance Pending', 0):,}", delta=f"₹{bkt_amts.get('Finance Pending', 0)/1e5:.1f} L", delta_color="off")
     k6.metric("Finance Hold (Red)", f"{bkt_cnts.get('Finance Hold', 0):,}", delta=f"₹{bkt_amts.get('Finance Hold', 0)/1e5:.1f} L", delta_color="off")
+
+    if sel_bkt != "ALL BUCKETS" or sel_aging != "ALL AGING":
+        _non_paid = df_f[df_f["Status_Clean"] != "PAID"]
+        _avg_d = float(_non_paid["Days Pending"].mean()) if not _non_paid.empty else 0.0
+        _max_d = int(_non_paid["Days Pending"].max()) if not _non_paid.empty else 0
+        _c30_b = int((_non_paid["Days Pending"] > 30).sum()) if not _non_paid.empty else 0
+        _c16_30 = int(((_non_paid["Days Pending"] > 15) & (_non_paid["Days Pending"] <= 30)).sum()) if not _non_paid.empty else 0
+        _c8_15 = int(((_non_paid["Days Pending"] > 7) & (_non_paid["Days Pending"] <= 15)).sum()) if not _non_paid.empty else 0
+        _c0_7 = int((_non_paid["Days Pending"] <= 7).sum()) if not _non_paid.empty else 0
+        st.info(
+            f"⏳ **Ageing Breakdown ({filter_title}):** "
+            f"Avg Pending: **{_avg_d:.1f} days** · Max: **{_max_d} days** | "
+            f"30+ Days: **{_c30_b:,}** · 16–30 Days: **{_c16_30:,}** · 8–15 Days: **{_c8_15:,}** · 0–7 Days: **{_c0_7:,}**"
+        )
 
     tab1, tab2, tab3, tab4 = st.tabs([
         "1. Payment Summary",
@@ -2258,9 +2311,20 @@ def render_payment_status_module():
         amt_s = df_f.groupby(g_clean)["Amount"].sum().reindex(piv.index).fillna(0).astype(int)
         stuck_s = piv[STUCK_BUCKETS].sum(axis=1).astype(int)
 
+        _np_df = df_f[df_f["Status_Clean"] != "PAID"]
+        _avg_map = _np_df.groupby(g_clean)["Days Pending"].mean().round(1) if not _np_df.empty else pd.Series(dtype=float)
+        _max_map = _np_df.groupby(g_clean)["Days Pending"].max() if not _np_df.empty else pd.Series(dtype=int)
+        _c30_map = _np_df[_np_df["Days Pending"] > 30].groupby(g_clean)["Invoice Id"].count() if not _np_df.empty else pd.Series(dtype=int)
+        avg_s = piv.index.map(_avg_map).fillna(0.0).round(1)
+        max_s = piv.index.map(_max_map).fillna(0).astype(int)
+        c30_s = piv.index.map(_c30_map).fillna(0).astype(int)
+
         pay_sum = pd.DataFrame({
             g_lbl: piv.index.astype(str),
             "Stuck Bills": stuck_s.values,
+            "30+ Days": c30_s.values,
+            "Avg Days": avg_s.values,
+            "Max Days": max_s.values,
             "Total Bills": tot_s.values,
             "Total Amount (₹)": amt_s.values,
         })
