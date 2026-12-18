@@ -1168,67 +1168,6 @@ def build_tripwise_pair_table(mcd_sub, _v=CACHE_SCHEMA_VER):
     return g[col_order]
 
 
-def generate_hindi_call_notes(uni_df, rdb_df, handoff_df, period_label):
-    if uni_df.empty:
-        return "Active filter mein koi data nahi hai."
-    tot_v = int(uni_df["VehicleNo"].nunique())
-    tot_ven = int(uni_df["Vendor"].nunique())
-    u_pct = (uni_df["Total_Wt"].sum() / uni_df["Total_Cap"].sum() * 100.0) if uni_df["Total_Cap"].sum() > 0 else 0.0
-    cpk = (uni_df["Total_Cost"].sum() / uni_df["Total_Wt"].sum()) if uni_df["Total_Wt"].sum() > 0 else 0.0
-    crits = int((uni_df["Util_Pct"] < 35.0).sum())
-    lows = int((uni_df["Util_Pct"] < 60.0).sum())
-    hi_cpk = int((uni_df["CPK"] > 5.0).sum())
-    lines = [
-        "========================================================================",
-        "   5 PM SOUTH ZONE MEETING — HINDI SPOKEN CALL NOTES (PADH KAR BOLNA)",
-        f"   Period: {period_label} | ROs: BLRRO, CHIRO, COKRO, HYDRO",
-        "========================================================================",
-        "",
-        "1) OPENING (OVERALL SOUTH):",
-        f"   'Good evening sir. Active period ({period_label}) mein South Zone mein total",
-        f"    {tot_v} unique contract vehicles aur {tot_ven} vendors chal rahe hain.'",
-        f"   'Overall Utilization {u_pct:.1f}% hai, CPK Rs.{cpk:.2f}/kg hai, aur Total Spend Rs.{uni_df['Total_Cost'].sum()/1e5:.2f} Lakh hai.'",
-        f"   'Total {lows} vehicles 60% se neeche hain (jinmein {crits} CRITICAL <35% hain) aur {hi_cpk} vehicles ka CPK Rs.5/kg se upar hai.'",
-        "",
-        "2) RO-WISE HEALTH BREAKDOWN:",
-    ]
-    for ro in SOUTH_ROS:
-        rg = uni_df[uni_df["VendorRO"] == ro]
-        if rg.empty:
-            continue
-        ru = (rg["Total_Wt"].sum() / rg["Total_Cap"].sum() * 100.0) if rg["Total_Cap"].sum() > 0 else 0.0
-        rc = (rg["Total_Cost"].sum() / rg["Total_Wt"].sum()) if rg["Total_Wt"].sum() > 0 else 0.0
-        lines.append(
-            f"   -> {ro}: {rg['VehicleNo'].nunique()} Vehs | Util {ru:.1f}% | CPK Rs.{rc:.2f} | "
-            f"Critical(<35%): {(rg['Util_Pct']<35).sum()} | Low(<60%): {(rg['Util_Pct']<60).sum()} | CPK>Rs.5: {(rg['CPK']>5).sum()}"
-        )
-
-    lines += ["", "3) TOP 5 WORST VEHICLES (IMMEDIATE ACTION):"]
-    for _, r in uni_df[uni_df["Util_Pct"] < 35.0].sort_values("Total_Cost", ascending=False).head(5).iterrows():
-        lines.append(
-            f"   * {r['VehicleNo']} ({r['VendorRO']} - {r['VendorBranch']} | {r['LH_Group']}): "
-            f"Util {r['Util_Pct']:.1f}%, CPK Rs.{r['CPK']:.2f}/kg, Cost Rs.{r['Total_Cost']:,.0f}"
-        )
-
-    lines += ["", "4) SAME-BRANCH RATE GAPS (SEEDHI SAVING):"]
-    if not rdb_df.empty:
-        tot_sav = int(rdb_df["Est Monthly Saving (Rs)"].sum())
-        lines.append(f"   'Sir, {len(rdb_df)} cases mein same branch par alag rates chal rahe hain — saving scope Rs.{tot_sav/1e5:.2f} Lakh/month hai.'")
-        for _, r in rdb_df.head(5).iterrows():
-            lines.append(f"   * {r['RO']} - {r['Branch']} ({r['Vehicle Model']}): Rs.{r['Min Rate (Rs)']:,} to Rs.{r['Max Rate (Rs)']:,} -> Saving Rs.{r['Est Monthly Saving (Rs)']:,}/mo")
-    else:
-        lines.append("   'Active filter mein koi same-branch rate gap nahi hai.'")
-
-    lines += ["", "5) ERP DATA HANDOFFS:"]
-    if not handoff_df.empty:
-        lines.append(f"   '{handoff_df['VehicleNo'].nunique()} vehicles ({len(handoff_df)} days) ke ERP contract/rate blank hain — alag sheet mein rakha hai.'")
-    else:
-        lines.append("   'Zero missing ERP contracts.'")
-    return "\n".join(lines)
-
-
-
-
 # ==================================================================
 # PAYMENT STATUS MODULE — HELPERS & ENGINE
 # ==================================================================
@@ -2076,7 +2015,7 @@ def render_network_utilization_module():
         "3. Same-Branch Rate Gaps",
         "4. Trip-wise Linehaul",
         "5. Missing ERP Contracts",
-        "6. Hindi Notes & Excel",
+        "6. Full Excel",
     ])
 
     # ------------------------------------------------------------------
@@ -2305,21 +2244,14 @@ def render_network_utilization_module():
             render_exec_html_table(h_disp_gt, height=tbl_h)
 
     # ------------------------------------------------------------------
-    # TAB 6: HINDI SPOKEN CALL NOTES & FULL EXCEL
+    # TAB 6: FULL EXCEL EXPORT
     # ------------------------------------------------------------------
     with tab6:
-        st.subheader("5 PM Call Notes (Hindi — Padh Kar Bolne Ke Liye) & Full Excel")
-        hindi_notes = generate_hindi_call_notes(uni_df, rdb_df, handoff_df, filter_title)
-        st.text_area("Hindi Spoken Call Notes:", value=hindi_notes, height=380)
-        c_dl1, c_dl2 = st.columns(2)
-        c_dl1.download_button(
-            "Download Hindi Call Notes (.txt)",
-            data=hindi_notes.encode("utf-8"),
-            file_name=f"Hindi_Notes_{filter_tag}_{datetime.date.today():%d_%b_%Y}.txt",
-            mime="text/plain", width="stretch",
-        )
+        st.subheader("Full Filtered Excel Export")
+        st.caption(f"Includes all summary tabs (with GRAND TOTAL on Row 2) + Logical Raw Daily & MCD Trip sheets for: **{filter_title}**")
+        c_dl1, _ = st.columns([1.8, 3.2])
         render_excel_download_box(
-            c_dl2, "Full Filtered Excel",
+            c_dl1, "Full Filtered Excel",
             f"South_Filtered_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
             _build_full_filtered_sheets, "full_tab6", filter_sig, btn_type="primary",
         )
@@ -2498,7 +2430,7 @@ def render_payment_status_module():
         "1. Payment Summary",
         f"2. Stuck Bills & Aging ({len(stuck_df):,})",
         f"3. Detailed Invoices ({tot_bills:,})",
-        "4. Hindi Call Notes & Full Excel",
+        "4. Full Excel",
     ])
 
     # ------------------------------------------------------------------
@@ -2526,11 +2458,11 @@ def render_payment_status_module():
 
         pay_sum = pd.DataFrame({
             g_lbl: piv.index.astype(str),
+            "Total Bills": tot_s.values,
             "Stuck Bills": stuck_s.values,
             "30+ Days": c30_s.values,
             "Avg Days": avg_s.values,
             "Max Days": max_s.values,
-            "Total Bills": tot_s.values,
             "Total Amount (₹)": amt_s.values,
         })
         for b in BUCKET_LABELS:
@@ -2544,11 +2476,11 @@ def render_payment_status_module():
 
         _gt_tot_b = int(tot_s.sum())
         _pay_gt_ov = {
+            "Total Bills": _gt_tot_b,
             "Stuck Bills": int(stuck_s.sum()),
             "30+ Days": int((_np_df["Days Pending"] > 30).sum()) if not _np_df.empty else 0,
             "Avg Days": round(float(_np_df["Days Pending"].mean()), 1) if not _np_df.empty else 0.0,
             "Max Days": int(_np_df["Days Pending"].max()) if not _np_df.empty else 0,
-            "Total Bills": _gt_tot_b,
             "Total Amount (₹)": int(amt_s.sum()),
         }
         for b in BUCKET_LABELS:
@@ -2630,44 +2562,19 @@ def render_payment_status_module():
         render_pay_html_table(add_invoice_grand_total(format_detailed_invoices_logical(det_sorted.head(400)), det_sorted), height=tbl_h, status_cols=["Payment Bucket", "ERP Status", "Aging Bucket"], days_cols=["Days Pending"])
 
     # ------------------------------------------------------------------
-    # TAB 4: HINDI SPOKEN CALL NOTES & FULL EXCEL
+    # TAB 4: FULL EXCEL EXPORT
     # ------------------------------------------------------------------
     with tab4:
-        st.subheader("Hindi Call Notes & Full Payment Excel Pack")
-        c30 = int((stuck_df["Days Pending"] > 30).sum()) if not stuck_df.empty else 0
-        lines = [
-            "========================================================================",
-            "   PENDING PAYMENTS REVIEW — HINDI CALL NOTES (PADH KAR BOLNE KE LIYE)",
-            f"   Scope: {filter_title}",
-            "========================================================================",
-            "",
-            "1) FILE RECONCILIATION & OVERALL STATUS:",
-            f"   'Sir, total {tot_bills:,} active bills (Rs.{df_f['Amount'].sum()/1e7:.2f} Cr) hain active filter mein.'",
-            f"   'Inmein se {bkt_cnts.get('Payment Pending / Paid', 0):,} bills ({bkt_cnts.get('Payment Pending / Paid', 0)/tot_bills*100:.1f}%) Payment Pending / Paid stage par hain.'",
-            f"   'Total {len(stuck_df):,} bills (Rs.{stuck_df['Amount'].sum()/1e7:.2f} Cr) alag-alag stages par stuck hain — jinmein {c30:,} bills 30 din se zyada purane hain.'",
-            "",
-            "2) BUCKET-WISE STUCK BREAKDOWN:",
-            f"   -> Draft                : {bkt_cnts.get('Draft', 0):,} bills (Rs.{bkt_amts.get('Draft', 0)/1e5:.1f} Lakh)",
-            f"   -> Cost Control Pending : {bkt_cnts.get('Cost Control Pending', 0):,} bills (Rs.{bkt_amts.get('Cost Control Pending', 0)/1e5:.1f} Lakh)",
-            f"   -> Finance Pending      : {bkt_cnts.get('Finance Pending', 0):,} bills (Rs.{bkt_amts.get('Finance Pending', 0)/1e5:.1f} Lakh)",
-            f"   -> Finance Hold         : {bkt_cnts.get('Finance Hold', 0):,} bills (Rs.{bkt_amts.get('Finance Hold', 0)/1e5:.1f} Lakh)",
-        ]
-        notes_txt = "\n".join(lines)
-        st.text_area("Hindi Call Notes:", value=notes_txt, height=340)
-        d1, d2 = st.columns(2)
-        d1.download_button(
-            "Download Hindi Call Notes (.txt)",
-            data=notes_txt.encode("utf-8"),
-            file_name=f"Payment_Hindi_Notes_{filter_tag}_{datetime.date.today():%d_%b_%Y}.txt",
-            mime="text/plain", width="stretch",
-        )
+        st.subheader("Full Payment Excel Pack")
+        st.caption(f"Includes Summary ({grp_mode}), Stuck Bills Aging Matrix, and All Filtered Invoices (all with GRAND TOTAL on Row 2) for: **{filter_title}**")
         def _full_pay_xl():
             return {
                 "1_Summary": (pay_sum_gt, f"Payment {grp_mode} Summary ({filter_title})"),
                 "2_Stuck_Aging": (age_tbl_gt if not stuck_df.empty else pd.DataFrame(), f"Stuck Bills Aging ({filter_title})"),
                 "3_Detailed_Invoices": (add_invoice_grand_total(format_detailed_invoices_logical(det_sorted), det_sorted), f"All Filtered Invoices ({filter_title})"),
             }
-        render_pay_excel_box(d2, "Full Payment Excel", f"Payment_Full_Report_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _full_pay_xl, "pay_full", (filter_sig, grp_mode), btn_type="primary")
+        d1, _ = st.columns([1.8, 3.2])
+        render_pay_excel_box(d1, "Full Payment Excel", f"Payment_Full_Report_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _full_pay_xl, "pay_full", (filter_sig, grp_mode), btn_type="primary")
 
 
 if active_module == "NU":
