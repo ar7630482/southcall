@@ -6,6 +6,12 @@ import lxml.etree as ET
 import numpy as np
 import pandas as pd
 import streamlit as st
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.datavalidation import DataValidation
+from openpyxl.formatting.rule import CellIsRule
+from openpyxl.chart import BarChart, Reference
 
 st.set_page_config(
     page_title="South Zone Contract Vehicle Review",
@@ -29,7 +35,7 @@ st.markdown(
         border-right: 1px solid #E2E8F0 !important;
     }
     .block-container {
-        padding-top: 1.1rem !important;
+        padding-top: 1.0rem !important;
         padding-bottom: 1.5rem !important;
         max-width: 98% !important;
     }
@@ -69,7 +75,7 @@ st.markdown(
         border: 1px solid #CBD5E1 !important;
         border-bottom: none !important;
         border-radius: 6px 6px 0 0 !important;
-        padding: 8px 16px !important;
+        padding: 8px 14px !important;
         color: #1E293B !important;
         font-weight: 600 !important;
     }
@@ -103,6 +109,14 @@ def map_lh_group(val):
     if "REGIONAL" in s:
         return "Regional"
     return "Feeder"
+
+
+def _south_ro_of_trip(row):
+    for col in ("Origin_RO", "Dest_RO", "VendorRO"):
+        v = str(row.get(col, "")).strip().upper()
+        if v in SOUTH_ROS:
+            return v
+    return str(row.get("Origin_RO", "UNKNOWN")).strip().upper()
 
 
 # ------------------------------------------------------------------
@@ -172,26 +186,17 @@ def _style_fails(val):
 def style_table(df, util_cols=None, cpk_cols=None, status_cols=None, saving_cols=None, fail_cols=None, fmt_map=None):
     styler = df.style.set_properties(**{"text-align": "center"})
     styler = styler.set_table_styles([{"selector": "th", "props": [("text-align", "center")]}])
-    if util_cols:
-        for c in util_cols:
-            if c in df.columns:
-                styler = styler.map(_style_util, subset=[c])
-    if cpk_cols:
-        for c in cpk_cols:
-            if c in df.columns:
-                styler = styler.map(_style_cpk, subset=[c])
-    if status_cols:
-        for c in status_cols:
-            if c in df.columns:
-                styler = styler.map(_style_status, subset=[c])
-    if saving_cols:
-        for c in saving_cols:
-            if c in df.columns:
-                styler = styler.map(_style_saving, subset=[c])
-    if fail_cols:
-        for c in fail_cols:
-            if c in df.columns:
-                styler = styler.map(_style_fails, subset=[c])
+    for cols, fn in [
+        (util_cols, _style_util),
+        (cpk_cols, _style_cpk),
+        (status_cols, _style_status),
+        (saving_cols, _style_saving),
+        (fail_cols, _style_fails),
+    ]:
+        if cols:
+            for c in cols:
+                if c in df.columns:
+                    styler = styler.map(fn, subset=[c])
     if fmt_map:
         valid_fmt = {k: v for k, v in fmt_map.items() if k in df.columns}
         if valid_fmt:
@@ -200,7 +205,7 @@ def style_table(df, util_cols=None, cpk_cols=None, status_cols=None, saving_cols
 
 
 # ------------------------------------------------------------------
-# STYLISH EXCEL 2013 WRITER (EXACT UI COLUMN ORDER + CENTER ALIGNED)
+# STYLISH SINGLE-TAB EXCEL 2013 WRITER
 # ------------------------------------------------------------------
 def _write_styled_sheet_2013(writer, df_in, sheet_name, title_txt):
     wb = writer.book
@@ -265,17 +270,13 @@ def _write_styled_sheet_2013(writer, df_in, sheet_name, title_txt):
             ws.conditional_format(start_r, ci, last_r, ci, {"type": "cell", "criteria": ">=", "value": 0.8, "format": cf_good})
         elif "cpk" in c_low:
             ws.conditional_format(start_r, ci, last_r, ci, {"type": "cell", "criteria": ">", "value": 5.0, "format": cf_fail})
-            ws.conditional_format(start_r, ci, last_r, ci, {"type": "cell", "criteria": "between", "minimum": 3.51, "maximum": 5.0, "format": cf_warn})
-            ws.conditional_format(start_r, ci, last_r, ci, {"type": "cell", "criteria": "<=", "value": 3.5, "format": cf_good})
         elif "status" in c_low:
             ws.conditional_format(start_r, ci, last_r, ci, {"type": "text", "criteria": "containing", "value": "CRITICAL", "format": cf_fail})
             ws.conditional_format(start_r, ci, last_r, ci, {"type": "text", "criteria": "containing", "value": "FAIL", "format": cf_fail})
             ws.conditional_format(start_r, ci, last_r, ci, {"type": "text", "criteria": "containing", "value": "LOW", "format": cf_fail})
-            ws.conditional_format(start_r, ci, last_r, ci, {"type": "text", "criteria": "containing", "value": "WATCH", "format": cf_warn})
             ws.conditional_format(start_r, ci, last_r, ci, {"type": "text", "criteria": "containing", "value": "GOOD", "format": cf_good})
         elif "saving" in c_low:
             ws.conditional_format(start_r, ci, last_r, ci, {"type": "cell", "criteria": ">=", "value": 50000, "format": cf_fail})
-            ws.conditional_format(start_r, ci, last_r, ci, {"type": "cell", "criteria": "between", "minimum": 20000, "maximum": 49999, "format": cf_warn})
 
     ws.autofilter(1, 0, last_r, max(len(df.columns) - 1, 0))
     ws.freeze_panes(2, 0)
@@ -293,7 +294,7 @@ def make_single_module_excel(sheets_dict):
 
 
 # ------------------------------------------------------------------
-# FAST XML READER & DATA PROCESSOR
+# FAST XML READER & DATA LOADERS
 # ------------------------------------------------------------------
 def fast_read_xlsx_sheet(file_source, sheet_name):
     with zipfile.ZipFile(file_source, "r") as z:
@@ -419,6 +420,7 @@ def process_south_datasets(dly_list, det_list, rl_list, div30_vehicles=None):
     mcd_s["Dest_RO"] = mcd_s["MCD_ToRO"].fillna(mcd_s["VendorRO"]).astype(str).str.strip().str.upper()
     mcd_s["Route_Pair"] = [f"{min(o, d)}-{max(o, d)}" for o, d in zip(mcd_s["Origin"], mcd_s["Dest"])]
     mcd_s["Direction"] = mcd_s["Origin"] + " -> " + mcd_s["Dest"]
+    mcd_s["South_RO"] = mcd_s.apply(_south_ro_of_trip, axis=1)
 
     ct_m = mcd_s["ContractType"].str.upper()
     m_div = np.where(mcd_s["VehicleNo"].isin(div30_set), 30.0, 26.0)
@@ -440,6 +442,7 @@ def load_prebuilt_south_gz(div30_tuple):
     mcd_s = pd.read_csv("south_mcd.csv.gz", low_memory=False)
     dly_s["LH_Group"] = dly_s["Primary_Type"].apply(map_lh_group)
     mcd_s["LH_Group"] = mcd_s["Final_Type"].apply(map_lh_group)
+    mcd_s["South_RO"] = mcd_s.apply(_south_ro_of_trip, axis=1)
     div30_set = {v.strip().upper() for v in div30_tuple if v.strip()}
     if div30_set:
         ct_d = dly_s["ContractType"].fillna("").astype(str).str.strip().str.upper()
@@ -475,109 +478,98 @@ def load_from_uploaded_zip(zip_bytes, div30_tuple):
 
 
 # ------------------------------------------------------------------
-# CACHED ANALYTICAL BUILDERS (100% HYBRID ACCURACY + IMPORTANT COLS FIRST)
+# UNIFIED HYBRID VEHICLE ENGINE (INCLUDES NATIONAL LH BLRSH-DELAP, CHIH-BWNDLH, HYDH-BWNDLH!)
 # ------------------------------------------------------------------
 @st.cache_data(show_spinner=False)
-def build_hybrid_all_vehicles(dly_sub):
-    """Accurate hybrid metrics per vehicle (Day-wise for Fixed Month/Day, Trip-wise for Fixed Per Trip) — prevents 0% on 24 FT etc."""
-    valid = dly_sub[~dly_sub["Missing_Contract"]].copy()
-    if valid.empty:
+def build_unified_vehicle_table(dly_sub, mcd_sub):
+    """
+    Combines:
+      1) Day-wise Fixed Month/Day vehicles from DailyReport (Regional, Feeder, OFD, PickUp, CO-LOADER)
+      2) Trip-wise vehicles from MCD/RouteLookup (National LH, Zonal LH, and Fixed Per Trip Regional/Feeder)
+    Guarantees 0 double-counting AND ensures National LH (BLRSH-DELAP, CHIH-BWNDLH, HYDH-BWNDLH) always appear!
+    """
+    parts = []
+
+    # Part 1: Day-wise Fixed Month/Day from dly_sub
+    if dly_sub is not None and not dly_sub.empty:
+        dw = dly_sub[
+            (~dly_sub["Missing_Contract"])
+            & dly_sub["Primary_Type"].isin(DAYWISE_CATS)
+            & dly_sub["ContractType"].str.upper().isin(["FIXED PER MONTH", "FIXED PER DAY"])
+        ].copy()
+        if not dw.empty:
+            ded = dw.groupby(
+                ["Period", "VendorRO", "VendorBranch", "VehicleNo", "VehicleModel", "LH_Group", "Primary_Type", "ContractType", "Date"],
+                dropna=False,
+            ).agg(
+                Vendor=("VendorName", "first"), Cap=("VehicleCapacity", "max"), Rate=("ContractCost", "max"),
+                MCDWt=("MCDWt", "sum"), OFDWt=("OFDWt", "sum"), PickupWt=("PickupWt", "sum"), ColoaderWt=("ColoaderWt", "sum"),
+                TotalWt=("TotalWt", "sum"), TotalCost=("Calc_Cost", "max"),
+            ).reset_index()
+            g1 = ded.groupby(
+                ["VendorRO", "VendorBranch", "VehicleNo", "VehicleModel", "LH_Group", "Primary_Type", "ContractType"],
+                dropna=False,
+            ).agg(
+                Vendor=("Vendor", "first"), Cap=("Cap", "median"), Rate=("Rate", "median"),
+                Units=("Date", "nunique"), Total_Wt=("TotalWt", "sum"), Total_Cost=("TotalCost", "sum"),
+                MCD_Wt=("MCDWt", "sum"), OFD_Wt=("OFDWt", "sum"), Pickup_Wt=("PickupWt", "sum"), Coloader_Wt=("ColoaderWt", "sum"),
+            ).reset_index()
+            g1["Total_Cap"] = g1["Cap"] * g1["Units"]
+            g1["Mode"] = "Day-wise"
+            parts.append(g1)
+
+    # Part 2: Trip-wise (National LH, Zonal LH, and Fixed Per Trip Regional/Feeder) from mcd_sub
+    if mcd_sub is not None and not mcd_sub.empty:
+        tw = mcd_sub[
+            mcd_sub["Final_Type"].isin(["National LH", "Zonal LH"])
+            | (mcd_sub["ContractType"].str.upper() == "FIXED PER TRIP")
+        ].copy()
+        if not tw.empty:
+            tw["VehicleModel"] = tw["Cap"].round(0).astype(int).astype(str) + " kg (" + tw["Final_Type"].astype(str) + ")"
+            tw["TotCap"] = tw["Cap"] * tw["Trips"]
+            g2 = tw.groupby(
+                ["South_RO", "Route_Pair", "VehicleNo", "VehicleModel", "LH_Group", "Final_Type", "ContractType"],
+                dropna=False,
+            ).agg(
+                Vendor=("VendorName", "first"), Cap=("Cap", "median"), Rate=("ContractCost_Raw", "median"),
+                Units=("Trips", "sum"), Total_Wt=("Wt", "sum"), Total_Cap=("TotCap", "sum"), Total_Cost=("Cost", "sum"),
+            ).reset_index().rename(columns={"South_RO": "VendorRO", "Route_Pair": "VendorBranch", "Final_Type": "Primary_Type"})
+            g2["MCD_Wt"] = g2["Total_Wt"]
+            g2["OFD_Wt"] = 0.0
+            g2["Pickup_Wt"] = 0.0
+            g2["Coloader_Wt"] = 0.0
+            g2["Mode"] = "Trip-wise"
+            parts.append(g2)
+
+    if not parts:
         return pd.DataFrame()
-    ct_u = valid["ContractType"].str.upper()
-    valid["Eff_Cap"] = np.where(
-        ct_u == "FIXED PER TRIP",
-        valid["VehicleCapacity"] * valid["NoOftrips"].clip(lower=1.0),
-        valid["VehicleCapacity"],
+
+    df_all = pd.concat(parts, ignore_index=True)
+    df_all["Util_Pct"] = np.where(df_all["Total_Cap"] > 0, (df_all["Total_Wt"] / df_all["Total_Cap"] * 100.0).round(1), 0.0)
+    df_all["CPK"] = np.where(df_all["Total_Wt"] > 0, (df_all["Total_Cost"] / df_all["Total_Wt"]).round(2), 0.0)
+    df_all["Status"] = np.where(
+        df_all["Util_Pct"] < 35.0, "CRITICAL (<35%)",
+        np.where(df_all["Util_Pct"] < 60.0, "LOW (<60%)",
+                 np.where(df_all["Util_Pct"] >= 80.0, "GOOD (>=80%)", "WATCH (60-80%)")),
     )
-    dedup = valid.groupby(
-        ["Period", "VendorRO", "VendorBranch", "VehicleNo", "VehicleModel", "Primary_Type", "ContractType", "Date"],
-        dropna=False,
-    ).agg(
-        VendorName=("VendorName", "first"),
-        Cap=("VehicleCapacity", "max"),
-        Eff_Cap=("Eff_Cap", "max"),
-        TotalWt=("TotalWt", "sum"),
-        TotalCost=("Calc_Cost", "max"),
-    ).reset_index()
-
-    g = dedup.groupby(["VendorRO", "VehicleModel", "VehicleNo"], dropna=False).agg(
-        Total_Wt=("TotalWt", "sum"),
-        Total_Cap=("Eff_Cap", "sum"),
-        Total_Cost=("TotalCost", "sum"),
-    ).reset_index()
-    g["Util_Pct"] = np.where(g["Total_Cap"] > 0, (g["Total_Wt"] / g["Total_Cap"] * 100.0).round(1), 0.0)
-    g["CPK"] = np.where(g["Total_Wt"] > 0, (g["Total_Cost"] / g["Total_Wt"]).round(2), 0.0)
-    return g
-
-
-@st.cache_data(show_spinner=False)
-def build_daywise_vehicle_summary(dly_sub):
-    valid = dly_sub[
-        (~dly_sub["Missing_Contract"])
-        & dly_sub["Primary_Type"].isin(DAYWISE_CATS)
-        & dly_sub["ContractType"].str.upper().isin(["FIXED PER MONTH", "FIXED PER DAY"])
-    ].copy()
-    if valid.empty:
-        return pd.DataFrame()
-
-    dedup = valid.groupby(
-        ["Period", "VendorRO", "VendorBranch", "VehicleNo", "VehicleModel", "Primary_Type", "ContractType", "Date"],
-        dropna=False,
-    ).agg(
-        VendorName=("VendorName", "first"),
-        Cap=("VehicleCapacity", "max"),
-        Rate=("ContractCost", "max"),
-        MCDWt=("MCDWt", "sum"),
-        OFDWt=("OFDWt", "sum"),
-        PickupWt=("PickupWt", "sum"),
-        ColoaderWt=("ColoaderWt", "sum"),
-        TotalWt=("TotalWt", "sum"),
-        TotalCost=("Calc_Cost", "max"),
-    ).reset_index()
-
-    g = dedup.groupby(
-        ["VendorRO", "VendorBranch", "VehicleNo", "VehicleModel", "Primary_Type", "ContractType"],
-        dropna=False,
-    ).agg(
-        Vendor=("VendorName", "first"),
-        Cap=("Cap", "median"),
-        Rate=("Rate", "median"),
-        Active_Days=("Date", "nunique"),
-        Zero_Wt_Days=("TotalWt", lambda s: int((s <= 0).sum())),
-        MCD_Wt=("MCDWt", "sum"),
-        OFD_Wt=("OFDWt", "sum"),
-        Pickup_Wt=("PickupWt", "sum"),
-        Coloader_Wt=("ColoaderWt", "sum"),
-        Total_Wt=("TotalWt", "sum"),
-        Total_Cost=("TotalCost", "sum"),
-    ).reset_index()
-
-    g["Day_Cap"] = g["Cap"] * g["Active_Days"]
-    g["Util_Pct"] = np.where(g["Day_Cap"] > 0, (g["Total_Wt"] / g["Day_Cap"] * 100.0).round(1), 0.0)
-    g["CPK"] = np.where(g["Total_Wt"] > 0, (g["Total_Cost"] / g["Total_Wt"]).round(2), 0.0)
-    g["Status"] = np.where(
-        g["Util_Pct"] < 35.0, "CRITICAL (<35%)",
-        np.where(g["Util_Pct"] < 60.0, "LOW (<60%)",
-                 np.where(g["Util_Pct"] >= 80.0, "GOOD (>=80%)", "WATCH (60-80%)")),
-    )
-    g = g.sort_values(["Util_Pct", "Total_Cost"], ascending=[True, False]).reset_index(drop=True)
-    # Important columns first, less important columns at the end
-    col_order = [
-        "VehicleNo", "Status", "Util_Pct", "CPK", "Total_Cost", "Rate", "Cap", "Total_Wt", "Day_Cap", "Active_Days",
-        "VehicleModel", "VendorRO", "VendorBranch", "Primary_Type", "ContractType", "Vendor",
-        "Zero_Wt_Days", "MCD_Wt", "OFD_Wt", "Pickup_Wt", "Coloader_Wt",
+    df_all = df_all.sort_values(["Util_Pct", "Total_Cost"], ascending=[True, False]).reset_index(drop=True)
+    cols = [
+        "VehicleNo", "Status", "Util_Pct", "CPK", "Total_Cost", "Rate", "Cap", "Total_Wt", "Total_Cap", "Units",
+        "Mode", "LH_Group", "Primary_Type", "VehicleModel", "VendorRO", "VendorBranch", "ContractType", "Vendor",
+        "MCD_Wt", "OFD_Wt", "Pickup_Wt", "Coloader_Wt",
     ]
-    return g[col_order]
+    return df_all[cols]
 
 
 @st.cache_data(show_spinner=False)
-def build_rate_disparity_table(veh_day_df):
-    if veh_day_df.empty:
+def build_rate_disparity_table(uni_df):
+    if uni_df is None or uni_df.empty:
+        return pd.DataFrame()
+    dw = uni_df[uni_df["Mode"] == "Day-wise"].copy()
+    if dw.empty:
         return pd.DataFrame()
     rows = []
-    for (ro, br, mod, cap, ct), grp in veh_day_df.groupby(
-        ["VendorRO", "VendorBranch", "VehicleModel", "Cap", "ContractType"]
-    ):
+    for (ro, br, mod, cap, ct), grp in dw.groupby(["VendorRO", "VendorBranch", "VehicleModel", "Cap", "ContractType"]):
         if len(grp) < 2:
             continue
         mn, mx = float(grp["Rate"].min()), float(grp["Rate"].max())
@@ -589,19 +581,11 @@ def build_rate_disparity_table(veh_day_df):
             costly_v = ", ".join(above.sort_values("Rate", ascending=False)["VehicleNo"].head(4).tolist())
             note = "Check ERP rate entry (very low min rate)" if ("Month" in str(ct) and mn < 15000) else f"Align {len(above)} costly vehicle(s) to Rs.{mn:,.0f}"
             rows.append({
-                "RO": ro,
-                "Branch": br,
-                "Vehicle Model": mod,
-                "Est Monthly Saving (Rs)": int(round(est_sav)),
-                "Rate Gap (Rs)": int(round(mx - mn)),
-                "Min Rate (Rs)": int(round(mn)),
-                "Max Rate (Rs)": int(round(mx)),
-                "Costly Count": len(above),
-                "Total Vehs": len(grp),
-                "Cap (kg)": int(round(cap)),
-                "Contract Type": ct,
-                "Costly Vehicles": costly_v,
-                "Action Note": note,
+                "RO": ro, "Branch": br, "Vehicle Model": mod,
+                "Est Monthly Saving (Rs)": int(round(est_sav)), "Rate Gap (Rs)": int(round(mx - mn)),
+                "Min Rate (Rs)": int(round(mn)), "Max Rate (Rs)": int(round(mx)),
+                "Costly Count": len(above), "Total Vehs": len(grp), "Cap (kg)": int(round(cap)),
+                "Contract Type": ct, "Costly Vehicles": costly_v, "Action Note": note,
             })
     if not rows:
         return pd.DataFrame()
@@ -610,82 +594,82 @@ def build_rate_disparity_table(veh_day_df):
 
 @st.cache_data(show_spinner=False)
 def build_tripwise_pair_table(mcd_sub):
-    tw = mcd_sub[
-        mcd_sub["Final_Type"].isin(["National LH", "Zonal LH"])
-        | (mcd_sub["ContractType"].str.upper() == "FIXED PER TRIP")
-    ].copy()
+    if mcd_sub is None or mcd_sub.empty:
+        return pd.DataFrame()
+    tw = mcd_sub[mcd_sub["Final_Type"].isin(["National LH", "Zonal LH"]) | (mcd_sub["ContractType"].str.upper() == "FIXED PER TRIP")].copy()
     if tw.empty:
         return pd.DataFrame()
     tw["Cap_Int"] = tw["Cap"].round(0).astype(int)
     g = tw.groupby(["Final_Type", "Route_Pair", "Direction", "Cap_Int", "Origin_RO", "Dest_RO"], dropna=False).agg(
-        Trips=("Trips", "sum"),
-        Carried_Wt=("Wt", "sum"),
-        Total_Cost=("Cost", "sum"),
+        Trips=("Trips", "sum"), Carried_Wt=("Wt", "sum"), Total_Cost=("Cost", "sum"),
         Vendors=("VendorName", lambda s: ", ".join(sorted(set(x for x in s if x))[:3])),
     ).reset_index()
     g["Total_Cap"] = g["Trips"] * g["Cap_Int"]
     g["Util_Pct"] = np.where(g["Total_Cap"] > 0, (g["Carried_Wt"] / g["Total_Cap"] * 100.0).round(1), 0.0)
     g["CPK"] = np.where(g["Carried_Wt"] > 0, (g["Total_Cost"] / g["Carried_Wt"]).round(2), 0.0)
     g["Per_Trip_Cost"] = np.where(g["Trips"] > 0, (g["Total_Cost"] / g["Trips"]).round(0), 0.0)
-    g["Status"] = np.where(
-        g["Util_Pct"] < 60.0, "FAIL (<60%)",
-        np.where(g["Util_Pct"] >= 80.0, "GOOD (>=80%)", "WATCH (60-80%)"),
-    )
+    g["Status"] = np.where(g["Util_Pct"] < 60.0, "FAIL (<60%)", np.where(g["Util_Pct"] >= 80.0, "GOOD (>=80%)", "WATCH (60-80%)"))
     g = g.sort_values(["Util_Pct", "Total_Cost"], ascending=[True, False]).reset_index(drop=True)
-    col_order = [
-        "Route_Pair", "Direction", "Status", "Util_Pct", "CPK", "Per_Trip_Cost", "Total_Cost",
-        "Cap_Int", "Trips", "Carried_Wt", "Total_Cap", "Final_Type", "Origin_RO", "Dest_RO", "Vendors",
-    ]
+    col_order = ["Route_Pair", "Direction", "Status", "Util_Pct", "CPK", "Per_Trip_Cost", "Total_Cost", "Cap_Int", "Trips", "Carried_Wt", "Total_Cap", "Final_Type", "Origin_RO", "Dest_RO", "Vendors"]
     return g[col_order]
 
 
-def generate_easy_english_notes(dly_sub, veh_day, rdb_df, tw_df, handoff_df, period_label):
-    tot_vehs = int(dly_sub["VehicleNo"].nunique())
-    tot_vens = int(dly_sub["VendorName"].nunique())
+def generate_hindi_call_notes(uni_df, rdb_df, handoff_df, period_label):
+    if uni_df.empty:
+        return "Active filter mein koi data nahi hai."
+    tot_v = int(uni_df["VehicleNo"].nunique())
+    tot_ven = int(uni_df["Vendor"].nunique())
+    u_pct = (uni_df["Total_Wt"].sum() / uni_df["Total_Cap"].sum() * 100.0) if uni_df["Total_Cap"].sum() > 0 else 0.0
+    cpk = (uni_df["Total_Cost"].sum() / uni_df["Total_Wt"].sum()) if uni_df["Total_Wt"].sum() > 0 else 0.0
+    crits = int((uni_df["Util_Pct"] < 35.0).sum())
+    lows = int((uni_df["Util_Pct"] < 60.0).sum())
+    hi_cpk = int((uni_df["CPK"] > 5.0).sum())
     lines = [
-        "SOUTH ZONE CONTRACT VEHICLE REVIEW - MEETING NOTES",
-        f"Period Covered : {period_label}",
-        "ROs Covered    : BLRRO, CHIRO, COKRO, HYDRO",
-        f"Prepared On    : {datetime.datetime.now().strftime('%d-%b-%Y %I:%M %p')}",
-        "=" * 72,
+        "========================================================================",
+        "   5 PM SOUTH ZONE MEETING — HINDI SPOKEN CALL NOTES (PADH KAR BOLNA)",
+        f"   Period: {period_label} | ROs: BLRRO, CHIRO, COKRO, HYDRO",
+        "========================================================================",
         "",
-        "1. FLEET COUNT OVERVIEW",
-        f"   - Total Unique Vehicles : {tot_vehs}",
-        f"   - Total Unique Vendors  : {tot_vens}",
+        "1) OPENING (OVERALL SOUTH):",
+        f"   'Good evening sir. Active period ({period_label}) mein South Zone mein total",
+        f"    {tot_v} unique contract vehicles aur {tot_ven} vendors chal rahe hain.'",
+        f"   'Overall Utilization {u_pct:.1f}% hai, CPK Rs.{cpk:.2f}/kg hai, aur Total Spend Rs.{uni_df['Total_Cost'].sum()/1e5:.2f} Lakh hai.'",
+        f"   'Total {lows} vehicles 60% se neeche hain (jinmein {crits} CRITICAL <35% hain) aur {hi_cpk} vehicles ka CPK Rs.5/kg se upar hai.'",
+        "",
+        "2) RO-WISE HEALTH BREAKDOWN:",
     ]
     for ro in SOUTH_ROS:
-        sub = dly_sub[dly_sub["VendorRO"] == ro]
-        if not sub.empty:
-            lines.append(f"   - {ro}: {sub['VehicleNo'].nunique()} vehicles | {sub['VendorName'].nunique()} vendors")
+        rg = uni_df[uni_df["VendorRO"] == ro]
+        if rg.empty:
+            continue
+        ru = (rg["Total_Wt"].sum() / rg["Total_Cap"].sum() * 100.0) if rg["Total_Cap"].sum() > 0 else 0.0
+        rc = (rg["Total_Cost"].sum() / rg["Total_Wt"].sum()) if rg["Total_Wt"].sum() > 0 else 0.0
+        lines.append(
+            f"   -> {ro}: {rg['VehicleNo'].nunique()} Vehs | Util {ru:.1f}% | CPK Rs.{rc:.2f} | "
+            f"Critical(<35%): {(rg['Util_Pct']<35).sum()} | Low(<60%): {(rg['Util_Pct']<60).sum()} | CPK>Rs.5: {(rg['CPK']>5).sum()}"
+        )
 
-    lines += ["", "2. DAY-WISE UTILIZATION & CPK (FIXED PER MONTH / DAY VEHICLES)"]
-    if not veh_day.empty:
-        tot_wt, tot_cap, tot_cost = veh_day["Total_Wt"].sum(), veh_day["Day_Cap"].sum(), veh_day["Total_Cost"].sum()
-        u_pct = (tot_wt / tot_cap * 100.0) if tot_cap > 0 else 0.0
-        cpk = (tot_cost / tot_wt) if tot_wt > 0 else 0.0
-        fails = int((veh_day["Util_Pct"] < 60.0).sum())
-        crits = int((veh_day["Util_Pct"] < 35.0).sum())
-        hi_cpk = int((veh_day["CPK"] > 5.0).sum())
-        lines.append(f"   - Overall Util: {u_pct:.1f}% | Overall CPK: Rs.{cpk:.2f}/kg | Total Spend: Rs.{tot_cost/1e5:.2f} Lakh")
-        lines.append(f"   - Vehicles Below 60% Util: {fails} (Critical <35%: {crits}) | CPK > Rs.5/kg: {hi_cpk}")
+    lines += ["", "3) TOP 5 WORST VEHICLES (IMMEDIATE ACTION):"]
+    for _, r in uni_df[uni_df["Util_Pct"] < 35.0].sort_values("Total_Cost", ascending=False).head(5).iterrows():
+        lines.append(
+            f"   * {r['VehicleNo']} ({r['VendorRO']} - {r['VendorBranch']} | {r['LH_Group']}): "
+            f"Util {r['Util_Pct']:.1f}%, CPK Rs.{r['CPK']:.2f}/kg, Cost Rs.{r['Total_Cost']:,.0f}"
+        )
 
-    lines += ["", "3. SAME-BRANCH RATE DIFFERENCES"]
+    lines += ["", "4) SAME-BRANCH RATE GAPS (SEEDHI SAVING):"]
     if not rdb_df.empty:
         tot_sav = int(rdb_df["Est Monthly Saving (Rs)"].sum())
-        lines.append(f"   - {len(rdb_df)} flagged branches | Monthly Saving Scope: Rs.{tot_sav:,} (Rs.{tot_sav/1e5:.2f} Lakh/month)")
+        lines.append(f"   'Sir, {len(rdb_df)} cases mein same branch par alag rates chal rahe hain — saving scope Rs.{tot_sav/1e5:.2f} Lakh/month hai.'")
         for _, r in rdb_df.head(5).iterrows():
-            lines.append(
-                f"     * {r['RO']} - {r['Branch']} | {r['Vehicle Model']} ({r['Cap (kg)']} kg): "
-                f"Rs.{r['Min Rate (Rs)']:,} to Rs.{r['Max Rate (Rs)']:,} (Saving Rs.{r['Est Monthly Saving (Rs)']:,}/mo)"
-            )
+            lines.append(f"   * {r['RO']} - {r['Branch']} ({r['Vehicle Model']}): Rs.{r['Min Rate (Rs)']:,} to Rs.{r['Max Rate (Rs)']:,} -> Saving Rs.{r['Est Monthly Saving (Rs)']:,}/mo")
     else:
-        lines.append("   - No same-branch rate differences in current filter.")
+        lines.append("   'Active filter mein koi same-branch rate gap nahi hai.'")
 
-    lines += ["", "4. MISSING ERP CONTRACTS (HANDOFFS)"]
+    lines += ["", "5) ERP DATA HANDOFFS:"]
     if not handoff_df.empty:
-        lines.append(f"   - {handoff_df['VehicleNo'].nunique()} vehicle(s) ({len(handoff_df)} days) have blank ERP ContractType/Cap/Rate.")
+        lines.append(f"   '{handoff_df['VehicleNo'].nunique()} vehicles ({len(handoff_df)} days) ke ERP contract/rate blank hain — alag sheet mein rakha hai.'")
     else:
-        lines.append("   - Zero missing ERP contracts in current filter.")
+        lines.append("   'Zero missing ERP contracts.'")
     return "\n".join(lines)
 
 
@@ -708,7 +692,7 @@ with st.sidebar:
         if up_zip is not None:
             dly_s, mcd_s = load_from_uploaded_zip(up_zip.getvalue(), div30_tuple)
 
-if dly_s.empty:
+if dly_s.empty and mcd_s.empty:
     st.info("Upload Monthly Util.zip from the left sidebar to load data.")
     st.stop()
 
@@ -721,22 +705,18 @@ full_screen = h_c2.toggle("Full-Screen Tables", value=False)
 tbl_h = 620 if full_screen else 400
 
 # ------------------------------------------------------------------
-# TOP CASCADING FILTER BAR (PERIOD FIRST!)
+# TOP CASCADING FILTER BAR (PERIOD, RO, BRANCH, LH WISE, VEHICLE MODEL, SEARCH)
 # ------------------------------------------------------------------
 f_c1, f_c2, f_c3, f_c4, f_c5, f_c6 = st.columns([1.3, 1.0, 1.35, 1.05, 1.2, 1.1])
-
-periods = ["Both Months (Combined)"] + sorted(dly_s["Period"].unique().tolist())
+periods = ["Both Months (Combined)"] + sorted(set(dly_s["Period"].dropna().unique()) | set(mcd_s["Period"].dropna().unique()))
 sel_period = f_c1.selectbox("Period", periods, index=len(periods) - 1)
-
-ro_opts = ["ALL SOUTH"] + SOUTH_ROS
-sel_ro = f_c2.selectbox("RO", ro_opts, index=0)
+sel_ro = f_c2.selectbox("RO", ["ALL SOUTH"] + SOUTH_ROS, index=0)
 
 _tmp_b = dly_s if sel_ro == "ALL SOUTH" else dly_s[dly_s["VendorRO"] == sel_ro]
 br_opts = ["ALL BRANCHES"] + sorted(_tmp_b["VendorBranch"].dropna().unique().tolist())
 sel_branch = f_c3.selectbox("Branch", br_opts, index=0)
 
-lh_opts = ["ALL", "National", "Zonal", "Regional", "Feeder"]
-sel_lh = f_c4.selectbox("LH Wise", lh_opts, index=0, help="Feeder includes Feeder, CO-LOADER, OFD, and PickUp")
+sel_lh = f_c4.selectbox("LH Wise", ["ALL", "National", "Zonal", "Regional", "Feeder"], index=0, help="Feeder includes Feeder, CO-LOADER, OFD, and PickUp")
 
 _tmp_m = _tmp_b if sel_branch == "ALL BRANCHES" else _tmp_b[_tmp_b["VendorBranch"] == sel_branch]
 mod_opts = ["ALL MODELS"] + sorted(_tmp_m["VehicleModel"].dropna().unique().tolist())
@@ -744,7 +724,7 @@ sel_model = f_c5.selectbox("Vehicle Type / Model", mod_opts, index=0)
 
 q_search = f_c6.text_input("Search", placeholder="Vehicle / Vendor / Route").strip().upper()
 
-# Apply Filters
+# Apply Filters cleanly to BOTH dly_f AND mcd_f
 dly_f = dly_s.copy()
 mcd_f = mcd_s.copy()
 if sel_period != "Both Months (Combined)":
@@ -765,230 +745,231 @@ if sel_model != "ALL MODELS":
     kept_v = set(dly_f["VehicleNo"].unique())
     mcd_f = mcd_f[mcd_f["VehicleNo"].isin(kept_v)]
 if q_search:
-    dly_f = dly_f[
-        dly_f["VehicleNo"].str.contains(q_search, na=False)
-        | dly_f["VendorName"].str.contains(q_search, na=False)
-        | dly_f["VendorBranch"].str.contains(q_search, na=False)
-    ]
-    mcd_f = mcd_f[
-        mcd_f["VehicleNo"].str.contains(q_search, na=False)
-        | mcd_f["VendorName"].str.contains(q_search, na=False)
-        | mcd_f["Final_Route"].str.contains(q_search, na=False)
-    ]
+    dly_f = dly_f[dly_f["VehicleNo"].str.contains(q_search, na=False) | dly_f["VendorName"].str.contains(q_search, na=False) | dly_f["VendorBranch"].str.contains(q_search, na=False)]
+    mcd_f = mcd_f[mcd_f["VehicleNo"].str.contains(q_search, na=False) | mcd_f["VendorName"].str.contains(q_search, na=False) | mcd_f["Final_Route"].str.contains(q_search, na=False) | mcd_f["Route_Pair"].str.contains(q_search, na=False)]
 
-# Compute Cached Tables
-hyb_all = build_hybrid_all_vehicles(dly_f)
-veh_day = build_daywise_vehicle_summary(dly_f)
-rdb_df = build_rate_disparity_table(veh_day)
+# Unified Hybrid Tables (Zero 0-bug for National LH!)
+uni_df = build_unified_vehicle_table(dly_f, mcd_f)
+rdb_df = build_rate_disparity_table(uni_df)
 tw_df = build_tripwise_pair_table(mcd_f)
-handoff_cols = [
-    "VehicleNo", "VendorRO", "VendorBranch", "TotalWt", "VehicleModel",
-    "Period", "Date", "VendorName", "Primary_Type", "VehicleCapacity", "ContractType", "ContractCost",
-]
-handoff_df = dly_f[dly_f["Missing_Contract"]].sort_values("TotalWt", ascending=False)[handoff_cols].reset_index(drop=True)
+handoff_cols = ["VehicleNo", "VendorRO", "VendorBranch", "TotalWt", "VehicleModel", "Period", "Date", "VendorName", "Primary_Type", "VehicleCapacity", "ContractType", "ContractCost"]
+handoff_df = dly_f[dly_f["Missing_Contract"]].sort_values("TotalWt", ascending=False)[handoff_cols].reset_index(drop=True) if not dly_f.empty else pd.DataFrame(columns=handoff_cols)
 
-# Top Executive KPI Strip (100% Hybrid Accurate)
+# Top Executive KPI Strip (100% Unified Hybrid — National LH Included!)
 k1, k2, k3, k4, k5, k6 = st.columns(6)
-tot_v = int(dly_f["VehicleNo"].nunique())
-tot_ven = int(dly_f["VendorName"].nunique())
-fail_v = int((hyb_all["Util_Pct"] < 60.0).sum()) if not hyb_all.empty else 0
-h_util = (hyb_all["Total_Wt"].sum() / hyb_all["Total_Cap"].sum() * 100.0) if (not hyb_all.empty and hyb_all["Total_Cap"].sum() > 0) else 0.0
-h_cpk = (hyb_all["Total_Cost"].sum() / hyb_all["Total_Wt"].sum()) if (not hyb_all.empty and hyb_all["Total_Wt"].sum() > 0) else 0.0
+tot_v = int(uni_df["VehicleNo"].nunique()) if not uni_df.empty else 0
+tot_ven = int(uni_df["Vendor"].nunique()) if not uni_df.empty else 0
+crit_v = int((uni_df["Util_Pct"] < 35.0).sum()) if not uni_df.empty else 0
+low_v = int((uni_df["Util_Pct"] < 60.0).sum()) if not uni_df.empty else 0
+h_util = (uni_df["Total_Wt"].sum() / uni_df["Total_Cap"].sum() * 100.0) if (not uni_df.empty and uni_df["Total_Cap"].sum() > 0) else 0.0
+h_cpk = (uni_df["Total_Cost"].sum() / uni_df["Total_Wt"].sum()) if (not uni_df.empty and uni_df["Total_Wt"].sum() > 0) else 0.0
 sav_tot = int(rdb_df["Est Monthly Saving (Rs)"].sum()) if not rdb_df.empty else 0
 
 k1.metric("Unique Vehicles", f"{tot_v:,}")
 k2.metric("Unique Vendors", f"{tot_ven:,}")
-k3.metric("Failed Vehs (<60%)", f"{fail_v:,}")
+k3.metric("Critical (<35%) / Low (<60%)", f"{crit_v:,} / {low_v:,}")
 k4.metric("Overall Util %", f"{h_util:.1f}%")
 k5.metric("Overall CPK", f"₹{h_cpk:.2f}/kg")
 k6.metric("Rate Gap Saving", f"₹{sav_tot/1e5:.2f} L/mo")
 
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+tab0, tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+    "0. Overall Summary",
     "1. Fleet & Model Counts",
     "2. Low Util & High CPK",
     "3. Same-Branch Rate Gaps",
     "4. Trip-wise Linehaul",
     "5. Missing ERP Contracts",
-    "6. Meeting Notes & Full Excel",
+    "6. Hindi Notes & Excel",
 ])
 
 # ------------------------------------------------------------------
-# TAB 1: FLEET & MODEL COUNTS (HYBRID ACCURATE + IMPORTANT COLS FIRST)
+# TAB 0: OVERALL EXECUTIVE DECISION-MAKING SUMMARY
+# ------------------------------------------------------------------
+with tab0:
+    if uni_df.empty:
+        st.info("No vehicles match the active filters.")
+    else:
+        ov_ro = uni_df.groupby("VendorRO").agg(
+            Total_Vehs=("VehicleNo", "nunique"),
+            Critical_35=("Util_Pct", lambda s: int((s < 35.0).sum())),
+            Low_60=("Util_Pct", lambda s: int((s < 60.0).sum())),
+            Watch_60_80=("Util_Pct", lambda s: int(((s >= 60.0) & (s < 80.0)).sum())),
+            Good_80=("Util_Pct", lambda s: int((s >= 80.0).sum())),
+            High_CPK_5=("CPK", lambda s: int((s > 5.0).sum())),
+            Total_Wt=("Total_Wt", "sum"),
+            Total_Cap=("Total_Cap", "sum"),
+            Total_Cost=("Total_Cost", "sum"),
+        ).reset_index()
+        ov_ro["Util_Pct"] = np.where(ov_ro["Total_Cap"] > 0, (ov_ro["Total_Wt"] / ov_ro["Total_Cap"] * 100.0).round(1), 0.0)
+        ov_ro["CPK"] = np.where(ov_ro["Total_Wt"] > 0, (ov_ro["Total_Cost"] / ov_ro["Total_Wt"]).round(2), 0.0)
+        if not rdb_df.empty:
+            rsav = rdb_df.groupby("RO")["Est Monthly Saving (Rs)"].sum().reset_index().rename(columns={"RO": "VendorRO", "Est Monthly Saving (Rs)": "Rate_Gap_Saving"})
+            ov_ro = ov_ro.merge(rsav, on="VendorRO", how="left")
+            ov_ro["Rate_Gap_Saving"] = ov_ro["Rate_Gap_Saving"].fillna(0).astype(int)
+        else:
+            ov_ro["Rate_Gap_Saving"] = 0
+        ov_ro = ov_ro[["VendorRO", "Util_Pct", "CPK", "Critical_35", "Low_60", "High_CPK_5", "Good_80", "Total_Vehs", "Total_Cost", "Rate_Gap_Saving"]].sort_values("Util_Pct").reset_index(drop=True)
+
+        ov_lh = uni_df.groupby("LH_Group").agg(
+            Total_Vehs=("VehicleNo", "nunique"),
+            Critical_35=("Util_Pct", lambda s: int((s < 35.0).sum())),
+            Low_60=("Util_Pct", lambda s: int((s < 60.0).sum())),
+            High_CPK_5=("CPK", lambda s: int((s > 5.0).sum())),
+            Total_Wt=("Total_Wt", "sum"),
+            Total_Cap=("Total_Cap", "sum"),
+            Total_Cost=("Total_Cost", "sum"),
+        ).reset_index()
+        ov_lh["Util_Pct"] = np.where(ov_lh["Total_Cap"] > 0, (ov_lh["Total_Wt"] / ov_lh["Total_Cap"] * 100.0).round(1), 0.0)
+        ov_lh["CPK"] = np.where(ov_lh["Total_Wt"] > 0, (ov_lh["Total_Cost"] / ov_lh["Total_Wt"]).round(2), 0.0)
+        ov_lh = ov_lh[["LH_Group", "Util_Pct", "CPK", "Critical_35", "Low_60", "High_CPK_5", "Total_Vehs", "Total_Cost"]].sort_values("Util_Pct").reset_index(drop=True)
+
+        t0_h1, t0_h2 = st.columns([4.5, 1.5])
+        t0_h1.subheader("RO-wise Health Matrix (Critical / Low / High CPK / Saving)")
+        t0_h2.download_button(
+            "Download Overall Excel (.xlsx)",
+            data=make_single_module_excel({
+                "RO_Health_Matrix": (ov_ro, f"South RO Health Matrix ({sel_period})"),
+                "LH_Group_Summary": (ov_lh, f"LH-Wise Summary ({sel_period})"),
+            }),
+            file_name=f"Tab0_Overall_Summary_{datetime.date.today():%d_%b_%Y}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch",
+        )
+        st_ov_ro = style_table(
+            ov_ro, util_cols=["Util_Pct"], cpk_cols=["CPK"], fail_cols=["Critical_35", "Low_60", "High_CPK_5"],
+            saving_cols=["Rate_Gap_Saving"], fmt_map={"Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Cost": "₹{:,.0f}", "Rate_Gap_Saving": "₹{:,.0f}"},
+        )
+        st.dataframe(st_ov_ro, width="stretch", hide_index=True)
+
+        st.markdown("---")
+        st.subheader("LH-Wise Summary (National / Zonal / Regional / Feeder)")
+        st_ov_lh = style_table(
+            ov_lh, util_cols=["Util_Pct"], cpk_cols=["CPK"], fail_cols=["Critical_35", "Low_60", "High_CPK_5"],
+            fmt_map={"Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Cost": "₹{:,.0f}"},
+        )
+        st.dataframe(st_ov_lh, width="stretch", hide_index=True)
+
+        st.markdown("---")
+        st.subheader("Top 5 Immediate Action Vehicles (Critical <35% & Highest Cost)")
+        top5_crit = uni_df[uni_df["Util_Pct"] < 35.0].sort_values("Total_Cost", ascending=False).head(5)[
+            ["VehicleNo", "VendorRO", "VendorBranch", "LH_Group", "Util_Pct", "CPK", "Total_Cost", "Rate", "Cap", "VehicleModel"]
+        ]
+        if not top5_crit.empty:
+            st.dataframe(style_table(top5_crit, util_cols=["Util_Pct"], cpk_cols=["CPK"], fmt_map={"Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Cost": "₹{:,.0f}", "Rate": "₹{:,.0f}"}), width="stretch", hide_index=True)
+        else:
+            st.success("Zero Critical (<35%) vehicles in active filter!")
+
+# ------------------------------------------------------------------
+# TAB 1: FLEET & MODEL COUNTS
 # ------------------------------------------------------------------
 with tab1:
-    ro_cnt = dly_f.groupby("VendorRO").agg(
-        Unique_Vehicles=("VehicleNo", "nunique"),
-        Unique_Vendors=("VendorName", "nunique"),
-        Total_Cost_Rs=("Calc_Cost", lambda s: round(s.sum(), 0)),
-        Total_Wt_MT=("TotalWt", lambda s: round(s.sum() / 1000.0, 1)),
-        Active_Veh_Days=("Date", "count"),
-    ).reset_index()
-    if not hyb_all.empty:
-        ro_u = hyb_all.groupby("VendorRO").agg(
-            W=("Total_Wt", "sum"), C=("Total_Cap", "sum"), Cost=("Total_Cost", "sum"),
-            Fail_Vehs=("Util_Pct", lambda s: int((s < 60.0).sum())),
-        ).reset_index()
-        ro_u["Util_Pct"] = np.where(ro_u["C"] > 0, (ro_u["W"] / ro_u["C"] * 100.0).round(1), 0.0)
-        ro_u["CPK"] = np.where(ro_u["W"] > 0, (ro_u["Cost"] / ro_u["W"]).round(2), 0.0)
-        ro_cnt = ro_cnt.merge(ro_u[["VendorRO", "Util_Pct", "CPK", "Fail_Vehs"]], on="VendorRO", how="left")
-        ro_cnt = ro_cnt[["VendorRO", "Util_Pct", "CPK", "Fail_Vehs", "Unique_Vehicles", "Unique_Vendors", "Total_Cost_Rs", "Total_Wt_MT", "Active_Veh_Days"]]
-        ro_cnt = ro_cnt.sort_values("Util_Pct", ascending=True).reset_index(drop=True)
-
-    mod_piv = dly_f.pivot_table(index="VehicleModel", columns="VendorRO", values="VehicleNo", aggfunc="nunique", fill_value=0)
-    ro_cols_present = [c for c in SOUTH_ROS if c in mod_piv.columns]
-    mod_piv["Total_Vehicles"] = dly_f.groupby("VehicleModel")["VehicleNo"].nunique()
-    mod_piv["Unique_Vendors"] = dly_f.groupby("VehicleModel")["VendorName"].nunique()
-    if not hyb_all.empty:
-        mu = hyb_all.groupby("VehicleModel").agg(
-            W=("Total_Wt", "sum"), C=("Total_Cap", "sum"), Cost=("Total_Cost", "sum"),
-            Fails=("Util_Pct", lambda s: int((s < 60.0).sum())),
-        )
-        mod_piv["Util_Pct"] = np.where(mu["C"].reindex(mod_piv.index).fillna(0) > 0, (mu["W"].reindex(mod_piv.index).fillna(0) / mu["C"].reindex(mod_piv.index).fillna(1) * 100.0).round(1), 0.0)
-        mod_piv["CPK"] = np.where(mu["W"].reindex(mod_piv.index).fillna(0) > 0, (mu["Cost"].reindex(mod_piv.index).fillna(0) / mu["W"].reindex(mod_piv.index).fillna(1)).round(2), 0.0)
-        mod_piv["Fail_Vehs"] = mu["Fails"].reindex(mod_piv.index).fillna(0).astype(int)
-        mod_piv = mod_piv.reset_index()
-        mod_piv = mod_piv[["VehicleModel", "Util_Pct", "CPK", "Fail_Vehs", "Total_Vehicles", "Unique_Vendors"] + ro_cols_present]
-        mod_piv = mod_piv.sort_values(["Fail_Vehs", "Util_Pct"], ascending=[False, True]).reset_index(drop=True)
+    if uni_df.empty:
+        st.info("No records match the active filters.")
     else:
-        mod_piv = mod_piv.reset_index()
-
-    t1_h1, t1_h2 = st.columns([4.5, 1.5])
-    t1_h1.subheader("RO-wise Summary (Worst Utilization First)")
-    t1_h2.download_button(
-        "Download Tab 1 Excel (.xlsx)",
-        data=make_single_module_excel({
-            "RO_Summary": (ro_cnt, f"South Zone RO Summary ({sel_period})"),
-            "Model_Counts": (mod_piv, f"Vehicle Model-wise Summary ({sel_period})"),
-        }),
-        file_name=f"Tab1_Fleet_Model_Summary_{datetime.date.today():%d_%b_%Y}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        width="stretch",
-    )
-
-    st_ro = style_table(
-        ro_cnt, util_cols=["Util_Pct"], cpk_cols=["CPK"], fail_cols=["Fail_Vehs"],
-        fmt_map={"Total_Cost_Rs": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Wt_MT": "{:,.1f}"},
-    )
-    ev_ro = st.dataframe(st_ro, width="stretch", hide_index=True, on_select="rerun", selection_mode="single-row")
-    if ev_ro and ev_ro.selection.rows:
-        picked_ro = ro_cnt.iloc[ev_ro.selection.rows[0]]["VendorRO"]
-        st.info(f"Raw Vehicle List — {picked_ro}")
-        raw_ro = dly_f[dly_f["VendorRO"] == picked_ro].groupby(
-            ["VehicleNo", "VehicleModel", "VendorBranch", "Primary_Type", "ContractType", "VendorName"], dropna=False
-        ).agg(Days=("Date", "nunique"), Cap=("VehicleCapacity", "median"), Rate=("ContractCost", "median"), Total_Wt=("TotalWt", "sum"), Total_Cost=("Calc_Cost", "sum")).reset_index()
-        st.dataframe(raw_ro, width="stretch", hide_index=True, height=tbl_h)
-
-    st.markdown("---")
-    st.subheader("Vehicle Model-wise Summary (All Models — Failures First)")
-    st_mod = style_table(mod_piv, util_cols=["Util_Pct"], cpk_cols=["CPK"], fail_cols=["Fail_Vehs"], fmt_map={"Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}"})
-    ev_mod = st.dataframe(st_mod, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
-    if ev_mod and ev_mod.selection.rows:
-        picked_mod = mod_piv.iloc[ev_mod.selection.rows[0]]["VehicleModel"]
-        st.info(f"Raw Daily Data — {picked_mod}")
-        sub_m = dly_f[dly_f["VehicleModel"] == picked_mod]
-        st.dataframe(
-            sub_m[["VehicleNo", "VendorRO", "VendorBranch", "Date", "Day_Util_Pct", "Day_CPK", "Calc_Cost", "TotalWt", "VehicleCapacity", "Primary_Type", "ContractType", "ContractCost", "VendorName", "Period"]],
-            width="stretch", hide_index=True, height=tbl_h,
+        mod_piv = uni_df.pivot_table(index="VehicleModel", columns="VendorRO", values="VehicleNo", aggfunc="nunique", fill_value=0)
+        ro_cols_present = [c for c in SOUTH_ROS if c in mod_piv.columns]
+        mu = uni_df.groupby("VehicleModel").agg(
+            Total_Vehicles=("VehicleNo", "nunique"),
+            Unique_Vendors=("Vendor", "nunique"),
+            Fail_Vehs=("Util_Pct", lambda s: int((s < 60.0).sum())),
+            W=("Total_Wt", "sum"), C=("Total_Cap", "sum"), Cost=("Total_Cost", "sum"),
         )
+        mod_piv["Util_Pct"] = np.where(mu["C"] > 0, (mu["W"] / mu["C"] * 100.0).round(1), 0.0)
+        mod_piv["CPK"] = np.where(mu["W"] > 0, (mu["Cost"] / mu["W"]).round(2), 0.0)
+        mod_piv["Fail_Vehs"] = mu["Fail_Vehs"].astype(int)
+        mod_piv["Total_Vehicles"] = mu["Total_Vehicles"].astype(int)
+        mod_piv["Unique_Vendors"] = mu["Unique_Vendors"].astype(int)
+        mod_piv = mod_piv.reset_index()[["VehicleModel", "Util_Pct", "CPK", "Fail_Vehs", "Total_Vehicles", "Unique_Vendors"] + ro_cols_present]
+        mod_piv = mod_piv.sort_values(["Fail_Vehs", "Util_Pct"], ascending=[False, True]).reset_index(drop=True)
+
+        t1_h1, t1_h2 = st.columns([4.5, 1.5])
+        t1_h1.subheader("Vehicle Model-wise Summary (Includes National/Zonal & Day-wise)")
+        t1_h2.download_button(
+            "Download Tab 1 Excel (.xlsx)",
+            data=make_single_module_excel({"Model_Summary": (mod_piv, f"Vehicle Model Summary ({sel_period})")}),
+            file_name=f"Tab1_Model_Summary_{datetime.date.today():%d_%b_%Y}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch",
+        )
+        st_mod = style_table(mod_piv, util_cols=["Util_Pct"], cpk_cols=["CPK"], fail_cols=["Fail_Vehs"], fmt_map={"Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}"})
+        ev_mod = st.dataframe(st_mod, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
+        if ev_mod and ev_mod.selection.rows:
+            picked_mod = mod_piv.iloc[ev_mod.selection.rows[0]]["VehicleModel"]
+            st.info(f"Vehicles under Model: {picked_mod}")
+            st.dataframe(uni_df[uni_df["VehicleModel"] == picked_mod], width="stretch", hide_index=True, height=340)
 
 # ------------------------------------------------------------------
-# TAB 2: LOW / ZERO UTILIZATION & HIGH CPK
+# TAB 2: LOW UTIL & HIGH CPK (ZERO KEYERROR + INCLUDES NATIONAL/ZONAL!)
 # ------------------------------------------------------------------
 with tab2:
     f1, f2, f3 = st.columns([2.0, 1.8, 1.5])
     status_pick = f1.selectbox("Filter by Status:", ["ALL", "CRITICAL (<35%)", "LOW (<60%)", "WATCH (60-80%)", "GOOD (>=80%)"])
     cpk_only = f2.checkbox("Show only High CPK (> ₹5/kg)", value=False)
 
-    vd_show = veh_day.copy()
-    if status_pick != "ALL":
-        vd_show = vd_show[vd_show["Status"] == status_pick]
-    if cpk_only:
-        vd_show = vd_show[vd_show["CPK"] > 5.0]
+    vd_show = uni_df.copy()
+    if not vd_show.empty:
+        if status_pick != "ALL" and "Status" in vd_show.columns:
+            vd_show = vd_show[vd_show["Status"] == status_pick]
+        if cpk_only and "CPK" in vd_show.columns:
+            vd_show = vd_show[vd_show["CPK"] > 5.0]
 
     f3.download_button(
         "Download Tab 2 Excel (.xlsx)",
-        data=make_single_module_excel({"Daywise_Vehicles": (vd_show, f"Day-wise Vehicle Utilization ({sel_period})")}),
+        data=make_single_module_excel({"Vehicles_Util_CPK": (vd_show, f"Vehicle Utilization & CPK ({sel_period})")}),
         file_name=f"Tab2_Low_Util_CPK_{datetime.date.today():%d_%b_%Y}.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        width="stretch",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch",
     )
-
-    st_vd = style_table(
-        vd_show, util_cols=["Util_Pct"], cpk_cols=["CPK"], status_cols=["Status"],
-        fmt_map={"Rate": "₹{:,.0f}", "Total_Cost": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Wt": "{:,.0f}", "Day_Cap": "{:,.0f}"},
-    )
-    ev_vd = st.dataframe(st_vd, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
-    if ev_vd and ev_vd.selection.rows:
-        picked_v = vd_show.iloc[ev_vd.selection.rows[0]]["VehicleNo"]
-        st.info(f"Day-by-Day Raw Data — {picked_v}")
-        raw_v = dly_f[dly_f["VehicleNo"] == picked_v][
-            ["Date", "Day_Util_Pct", "Day_CPK", "Calc_Cost", "TotalWt", "VehicleCapacity", "MCDWt", "OFDWt", "PickupWt", "ColoaderWt", "Primary_Type", "ContractType", "ContractCost", "VendorRO", "VendorBranch", "Period"]
-        ]
-        st.dataframe(raw_v, width="stretch", hide_index=True, height=340)
+    if vd_show.empty:
+        st.info("No vehicles match this Status / CPK filter.")
+    else:
+        st_vd = style_table(
+            vd_show, util_cols=["Util_Pct"], cpk_cols=["CPK"], status_cols=["Status"],
+            fmt_map={"Rate": "₹{:,.0f}", "Total_Cost": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Total_Wt": "{:,.0f}", "Total_Cap": "{:,.0f}"},
+        )
+        ev_vd = st.dataframe(st_vd, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
+        if ev_vd and ev_vd.selection.rows:
+            row_v = vd_show.iloc[ev_vd.selection.rows[0]]
+            picked_v = row_v["VehicleNo"]
+            st.info(f"Raw History — {picked_v} ({row_v['Mode']})")
+            if row_v["Mode"] == "Trip-wise":
+                raw_v = mcd_f[mcd_f["VehicleNo"] == picked_v][["Period", "Date", "Route_Pair", "Direction", "Trip_Util_Pct", "Trip_CPK", "Cost", "Wt", "Cap", "VendorName", "RefNumber"]]
+            else:
+                raw_v = dly_f[dly_f["VehicleNo"] == picked_v][["Period", "Date", "Day_Util_Pct", "Day_CPK", "Calc_Cost", "TotalWt", "VehicleCapacity", "MCDWt", "OFDWt", "PickupWt", "ColoaderWt", "Primary_Type", "VendorBranch"]]
+            st.dataframe(raw_v, width="stretch", hide_index=True, height=340)
 
 # ------------------------------------------------------------------
-# TAB 3: SAME-BRANCH RATE DISPARITY
+# TAB 3: SAME-BRANCH RATE GAPS
 # ------------------------------------------------------------------
 with tab3:
     t3_h1, t3_h2 = st.columns([4.5, 1.5])
     t3_h1.subheader("Same-Branch Rate Gaps (Highest Monthly Saving First)")
-    if not rdb_df.empty:
-        t3_h2.download_button(
-            "Download Tab 3 Excel (.xlsx)",
-            data=make_single_module_excel({"Rate_Disparity": (rdb_df, f"Same-Branch Rate Gaps ({sel_period})")}),
-            file_name=f"Tab3_Rate_Disparity_{datetime.date.today():%d_%b_%Y}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            width="stretch",
-        )
-        st_r = style_table(
-            rdb_df, saving_cols=["Est Monthly Saving (Rs)", "Rate Gap (Rs)"],
-            fmt_map={"Min Rate (Rs)": "₹{:,.0f}", "Max Rate (Rs)": "₹{:,.0f}", "Rate Gap (Rs)": "₹{:,.0f}", "Est Monthly Saving (Rs)": "₹{:,.0f}"},
-        )
+    if rdb_df.empty:
+        st.success("No same-branch rate differences found in active filter.")
+    else:
+        t3_h2.download_button("Download Tab 3 Excel (.xlsx)", data=make_single_module_excel({"Rate_Disparity": (rdb_df, f"Same-Branch Rate Gaps ({sel_period})")}), file_name=f"Tab3_Rate_Disparity_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
+        st_r = style_table(rdb_df, saving_cols=["Est Monthly Saving (Rs)", "Rate Gap (Rs)"], fmt_map={"Min Rate (Rs)": "₹{:,.0f}", "Max Rate (Rs)": "₹{:,.0f}", "Rate Gap (Rs)": "₹{:,.0f}", "Est Monthly Saving (Rs)": "₹{:,.0f}"})
         ev_r = st.dataframe(st_r, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
         if ev_r and ev_r.selection.rows:
             row_r = rdb_df.iloc[ev_r.selection.rows[0]]
             st.info(f"All Vehicles in {row_r['Branch']} | {row_r['Vehicle Model']} ({row_r['Cap (kg)']} kg, {row_r['Contract Type']})")
-            sub_r = veh_day[
-                (veh_day["VendorRO"] == row_r["RO"])
-                & (veh_day["VendorBranch"] == row_r["Branch"])
-                & (veh_day["VehicleModel"] == row_r["Vehicle Model"])
-                & (veh_day["Cap"].round(0).astype(int) == row_r["Cap (kg)"])
-                & (veh_day["ContractType"] == row_r["Contract Type"])
-            ].sort_values("Rate", ascending=False)
+            sub_r = uni_df[(uni_df["Mode"] == "Day-wise") & (uni_df["VendorRO"] == row_r["RO"]) & (uni_df["VendorBranch"] == row_r["Branch"]) & (uni_df["VehicleModel"] == row_r["Vehicle Model"]) & (uni_df["Cap"].round(0).astype(int) == row_r["Cap (kg)"]) & (uni_df["ContractType"] == row_r["Contract Type"])].sort_values("Rate", ascending=False)
             st.dataframe(sub_r, width="stretch", hide_index=True)
-    else:
-        st.success("No same-branch rate differences found in current filter.")
 
 # ------------------------------------------------------------------
-# TAB 4: TRIP-WISE LINEHAUL
+# TAB 4: TRIP-WISE LINEHAUL (NATIONAL, ZONAL, FIXED-PER-TRIP REGIONAL)
 # ------------------------------------------------------------------
 with tab4:
     t4_h1, t4_h2 = st.columns([4.5, 1.5])
     t4_h1.subheader("Trip-wise Linehaul Performance (Failures First)")
-    if not tw_df.empty:
-        t4_h2.download_button(
-            "Download Tab 4 Excel (.xlsx)",
-            data=make_single_module_excel({"Tripwise_Linehaul": (tw_df, f"Trip-wise Linehaul ({sel_period})")}),
-            file_name=f"Tab4_Tripwise_Linehaul_{datetime.date.today():%d_%b_%Y}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            width="stretch",
-        )
-        st_tw = style_table(
-            tw_df, util_cols=["Util_Pct"], cpk_cols=["CPK"], status_cols=["Status"],
-            fmt_map={"Total_Cost": "₹{:,.0f}", "Per_Trip_Cost": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Carried_Wt": "{:,.0f}", "Total_Cap": "{:,.0f}"},
-        )
+    if tw_df.empty:
+        st.info("No trip-wise linehaul records in active filter.")
+    else:
+        t4_h2.download_button("Download Tab 4 Excel (.xlsx)", data=make_single_module_excel({"Tripwise_Linehaul": (tw_df, f"Trip-wise Linehaul ({sel_period})")}), file_name=f"Tab4_Tripwise_Linehaul_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
+        st_tw = style_table(tw_df, util_cols=["Util_Pct"], cpk_cols=["CPK"], status_cols=["Status"], fmt_map={"Total_Cost": "₹{:,.0f}", "Per_Trip_Cost": "₹{:,.0f}", "Util_Pct": "{:.1f}%", "CPK": "₹{:.2f}", "Carried_Wt": "{:,.0f}", "Total_Cap": "{:,.0f}"})
         ev_tw = st.dataframe(st_tw, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
         if ev_tw and ev_tw.selection.rows:
             r_tw = tw_df.iloc[ev_tw.selection.rows[0]]
             st.info(f"Raw MCD Trips — {r_tw['Direction']} ({r_tw['Cap_Int']} kg)")
-            sub_tw = mcd_f[
-                (mcd_f["Direction"] == r_tw["Direction"])
-                & (mcd_f["Cap"].round(0).astype(int) == r_tw["Cap_Int"])
-                & (mcd_f["Final_Type"] == r_tw["Final_Type"])
-            ][["Date", "VehicleNo", "Trip_Util_Pct", "Trip_CPK", "Cost", "Wt", "Cap", "Final_Route", "VendorName", "ContractType", "RefNumber", "Period"]]
+            sub_tw = mcd_f[(mcd_f["Direction"] == r_tw["Direction"]) & (mcd_f["Cap"].round(0).astype(int) == r_tw["Cap_Int"]) & (mcd_f["Final_Type"] == r_tw["Final_Type"])][["Period", "Date", "VehicleNo", "Trip_Util_Pct", "Trip_CPK", "Cost", "Wt", "Cap", "Final_Route", "VendorName", "ContractType", "RefNumber"]]
             st.dataframe(sub_tw, width="stretch", hide_index=True, height=340)
-    else:
-        st.info("No trip-wise linehaul records in current filter.")
 
 # ------------------------------------------------------------------
 # TAB 5: MISSING ERP CONTRACTS
@@ -999,45 +980,35 @@ with tab5:
     if handoff_df.empty:
         st.success("Zero missing ERP contracts in active filter!")
     else:
-        t5_h2.download_button(
-            "Download Tab 5 Excel (.xlsx)",
-            data=make_single_module_excel({"Missing_Contracts": (handoff_df, f"Missing ERP Contracts ({sel_period})")}),
-            file_name=f"Tab5_Missing_Contracts_{datetime.date.today():%d_%b_%Y}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            width="stretch",
-        )
+        t5_h2.download_button("Download Tab 5 Excel (.xlsx)", data=make_single_module_excel({"Missing_Contracts": (handoff_df, f"Missing ERP Contracts ({sel_period})")}), file_name=f"Tab5_Missing_Contracts_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
         st.warning(f"{handoff_df['VehicleNo'].nunique()} vehicle(s) across {len(handoff_df)} day(s) have blank ContractType, Capacity, or Rate in ERP.")
         st.dataframe(handoff_df, width="stretch", hide_index=True, height=tbl_h)
 
 # ------------------------------------------------------------------
-# TAB 6: MEETING NOTES & FULL STYLISH EXCEL 2013 PACK
+# TAB 6: HINDI SPOKEN CALL NOTES & FULL EXCEL
 # ------------------------------------------------------------------
 with tab6:
-    st.subheader("Meeting Summary & Full Excel 2013 Report Pack")
-    notes_text = generate_easy_english_notes(dly_f, veh_day, rdb_df, tw_df, handoff_df, sel_period)
-    st.text_area("Meeting Notes (Easy Professional English):", value=notes_text, height=360)
+    st.subheader("5 PM Call Notes (Hindi — Padh Kar Bolne Ke Liye) & Full Excel")
+    hindi_notes = generate_hindi_call_notes(uni_df, rdb_df, handoff_df, sel_period)
+    st.text_area("Hindi Spoken Call Notes:", value=hindi_notes, height=380)
     c_dl1, c_dl2 = st.columns(2)
     c_dl1.download_button(
-        "Download Meeting Notes (.txt)",
-        data=notes_text.encode("utf-8"),
-        file_name=f"South_Zone_Meeting_Notes_{datetime.date.today():%d_%b_%Y}.txt",
-        mime="text/plain",
-        width="stretch",
+        "Download Hindi Call Notes (.txt)",
+        data=hindi_notes.encode("utf-8"),
+        file_name=f"South_Zone_Hindi_Call_Notes_{datetime.date.today():%d_%b_%Y}.txt",
+        mime="text/plain", width="stretch",
     )
-    if c_dl2.button("Prepare Full Stylish Excel 2013 Pack (.xlsx)", type="primary", width="stretch"):
-        st.session_state["_full_xl_2013"] = make_single_module_excel({
-            "1_RO_Summary": (ro_cnt, f"South Zone RO Summary ({sel_period})"),
-            "2_Model_Counts": (mod_piv, f"Vehicle Model-wise Summary ({sel_period})"),
-            "3_Daywise_Vehicles": (veh_day, f"Day-wise Vehicle Utilization ({sel_period})"),
-            "4_Rate_Disparity": (rdb_df, f"Same-Branch Rate Gaps ({sel_period})"),
-            "5_Tripwise_Linehaul": (tw_df, f"Trip-wise Linehaul ({sel_period})"),
-            "6_Missing_Contracts": (handoff_df, f"Missing ERP Contracts ({sel_period})"),
+    if c_dl2.button("Prepare Filtered Full Excel (.xlsx)", type="primary", width="stretch"):
+        st.session_state["_filt_full_xl"] = make_single_module_excel({
+            "1_All_Vehicles": (uni_df, f"All Vehicles ({sel_period})"),
+            "2_Rate_Disparity": (rdb_df, f"Same-Branch Rate Gaps ({sel_period})"),
+            "3_Tripwise_Linehaul": (tw_df, f"Trip-wise Linehaul ({sel_period})"),
+            "4_Missing_Contracts": (handoff_df, f"Missing ERP Contracts ({sel_period})"),
         })
-    if "_full_xl_2013" in st.session_state:
+    if "_filt_full_xl" in st.session_state:
         st.download_button(
-            "Download Full Excel 2013 Pack (.xlsx)",
-            data=st.session_state["_full_xl_2013"],
-            file_name=f"South_Zone_Full_Report_Excel2013_{datetime.date.today():%d_%b_%Y}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            width="stretch",
+            "Download Filtered Full Excel (.xlsx)",
+            data=st.session_state["_filt_full_xl"],
+            file_name=f"South_Zone_Filtered_Report_{datetime.date.today():%d_%b_%Y}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch",
         )
