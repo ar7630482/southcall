@@ -15,7 +15,7 @@ from openpyxl.formatting.rule import CellIsRule
 from openpyxl.chart import BarChart, Reference
 
 st.set_page_config(
-    page_title="South Zone Contract Vehicle Review",
+    page_title="Trackon Ops — Network Utilization & Payment Status",
     page_icon="🚚",
     layout="wide",
     initial_sidebar_state="collapsed",
@@ -1081,474 +1081,1187 @@ def generate_hindi_call_notes(uni_df, rdb_df, handoff_df, period_label):
     return "\n".join(lines)
 
 
-# ------------------------------------------------------------------
-# SIDEBAR (OPTIONAL NEW ZIP UPLOAD / 30-DAY OVERRIDE)
-# ------------------------------------------------------------------
-with st.sidebar:
-    st.header("Data Settings")
-    has_prebuilt = os.path.exists("south_daily.csv.gz") and os.path.exists("south_mcd.csv.gz")
-    opts = ["Pre-Loaded South Data (Instant)", "Upload New Monthly Util.zip"] if has_prebuilt else ["Upload New Monthly Util.zip"]
-    src_mode = st.radio("Data Source:", opts, index=0)
-    div30_input = st.text_input("30-Day Divisor Vehicles (optional):", value="")
-    div30_tuple = tuple(sorted({x.strip().upper() for x in div30_input.split(",") if x.strip()}))
 
-    dly_s, mcd_s = pd.DataFrame(), pd.DataFrame()
-    if src_mode == "Pre-Loaded South Data (Instant)":
-        dly_s, mcd_s = load_prebuilt_south_gz(div30_tuple)
+
+# ==================================================================
+# PAYMENT STATUS MODULE — HELPERS & ENGINE
+# ==================================================================
+BUCKET_LABELS = [
+    "Payment Pending / Paid",
+    "Draft",
+    "Cost Control Pending",
+    "Finance Pending",
+    "Finance Hold",
+]
+STUCK_BUCKETS = ["Draft", "Cost Control Pending", "Finance Pending", "Finance Hold"]
+EXCLUDED_STATUSES = {"CANCELLED", "DECLINED", "FAILED"}
+CACHE_VER = "pay_v1_exec"
+
+# Default RO -> Zone mapping (used when Ro & Branch list is not present)
+RO_ZONE_FALLBACK = {
+    "BLRRO": "SOUTH", "CHIRO": "SOUTH", "COKRO": "SOUTH", "HYDRO": "SOUTH",
+    "DELRO": "NORTH", "GGNRO": "NORTH", "HRYRO": "NORTH", "JPRRO": "NORTH",
+    "LKORO": "NORTH", "UPWRO": "NORTH", "PBRO": "NORTH", "HPJRO": "NORTH", "HORO": "NORTH",
+    "MUMRO": "WEST", "MAHRO": "WEST", "AMDRO": "WEST", "BHORO": "WEST", "NGPRO": "WEST",
+    "CCURO": "EAST", "BBSRO": "EAST", "PATRO": "EAST", "GAURO": "EAST", "RNCRO": "EAST",
+}
+
+
+def map_pay_group(s):
+    u = str(s or "").strip().upper()
+    if u in ("PAID", "PAYMENT_PENDING"):
+        return "Payment Pending / Paid"
+    if u == "DRAFT":
+        return "Draft"
+    if u == "PENDING":
+        return "Cost Control Pending"
+    if u == "FINANCE_PENDING":
+        return "Finance Pending"
+    if u in ("FINANCE_HOLD", "HOLD"):
+        return "Finance Hold"
+    return "Other"
+
+
+def _fmt_pct_cnt(cnt, tot):
+    pct = (cnt / tot * 100.0) if tot > 0 else 0.0
+    return f"{pct:.1f}% ({int(cnt):,})"
+
+
+def _sort_months_desc(months):
+    def _key(m):
+        try:
+            return pd.to_datetime(f"01-{m}", format="%d-%b-%Y")
+        except Exception:
+            return pd.Timestamp("1900-01-01")
+    return sorted(set(months), key=_key, reverse=True)
+
+
+# ------------------------------------------------------------------
+# FAST XML XLSX READER (READS 110MB+ ALL_DATA.XLSX CLEANLY)
+# ------------------------------------------------------------------
+def fast_read_payment_xlsx(file_source):
+    with zipfile.ZipFile(file_source, "r") as z:
+        wb_xml = ET.fromstring(z.read("xl/workbook.xml"))
+        ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+        sh = wb_xml.find(".//m:sheet", ns)
+        if sh is None:
+            return pd.DataFrame()
+        rid = sh.attrib.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
+        rels_xml = ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))
+        target = next((rel.attrib.get("Target") for rel in rels_xml if rel.attrib.get("Id") == rid), None)
+        if not target:
+            return pd.DataFrame()
+        if not target.startswith("xl/"):
+            target = "xl/" + target.lstrip("/")
+
+        ss = []
+        if "xl/sharedStrings.xml" in z.namelist():
+            with z.open("xl/sharedStrings.xml") as f:
+                for _, elem in ET.iterparse(f, events=("end",), tag="{http://schemas.openxmlformats.org/spreadsheetml/2006/main}si"):
+                    ss.append("".join(t.text or "" for t in elem.findall(".//{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t")))
+                    elem.clear()
+
+        keep_names = {
+            "Invoice Id", "Bill No.", "Status", "Amount", "Net Payable Amount", "Balance Payable Amount",
+            "Vendor Name", "ro_selection", "branch_name", "state_name", "Category",
+            "Invoice Date", "start date", "end date", "Submitted At", "Approved_at", "Last Approved At",
+            "Name", "Pending With", "TAT", "vehicle_no", "Utr Number",
+            "Finance Revert Remarks 1", "Approver Revert Remarks", "Invoice remarks", "Approver Remarks",
+            "hold.name", "hold.time",
+        }
+        col_map = {}
+        def col_idx(ref):
+            letters = "".join(c for c in ref if c.isalpha())
+            if letters not in col_map:
+                idx = 0
+                for c in letters:
+                    idx = idx * 26 + (ord(c.upper()) - ord("A") + 1)
+                col_map[letters] = idx - 1
+            return col_map[letters]
+
+        headers = None
+        keep_indices = []
+        keep_headers = []
+        rows = []
+        with z.open(target) as f:
+            for _, elem in ET.iterparse(f, events=("end",), tag="{http://schemas.openxmlformats.org/spreadsheetml/2006/main}row"):
+                vals = {}
+                for c in elem:
+                    r, t = c.attrib.get("r", ""), c.attrib.get("t", "")
+                    ci = col_idx(r) if r else -1
+                    if headers is not None and ci not in keep_indices_set:
+                        continue
+                    v_el = c.find("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}v")
+                    if v_el is not None and v_el.text is not None:
+                        val = ss[int(v_el.text)] if t == "s" else v_el.text
+                    else:
+                        is_el = c.find("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}is")
+                        val = "".join(x.text or "" for x in is_el.findall(".//{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t")) if is_el is not None else None
+                    if ci >= 0:
+                        vals[ci] = val
+                if headers is None:
+                    ncols = max(vals.keys()) + 1 if vals else 0
+                    headers = [str(vals.get(i, f"Col{i}")).strip() for i in range(ncols)]
+                    keep_indices = [i for i, h in enumerate(headers) if h in keep_names]
+                    keep_indices_set = set(keep_indices)
+                    keep_headers = [headers[i] for i in keep_indices]
+                else:
+                    rows.append([vals.get(i, None) for i in keep_indices])
+                elem.clear()
+        return pd.DataFrame(rows, columns=keep_headers)
+
+
+def prepare_payment_frame(df_in):
+    """Exact cleaning, reconciliation, 5-bucket mapping, Invoice Month, Days Pending & Aging Buckets."""
+    if df_in is None or df_in.empty:
+        return pd.DataFrame(), 0, 0
+    raw_total = len(df_in)
+    df = df_in.copy()
+
+    # Load RO->Zone map if file exists
+    ro_z_map = dict(RO_ZONE_FALLBACK)
+    if os.path.exists("Ro & Branch list (1).xlsx"):
+        try:
+            d_ro = pd.read_excel("Ro & Branch list (1).xlsx")
+            for _, r in d_ro.dropna(subset=["RPTRO", "Zone"]).iterrows():
+                ro_z_map[str(r["RPTRO"]).strip().upper()] = str(r["Zone"]).strip().upper()
+        except Exception:
+            pass
+
+    for col in ["Invoice Id", "Bill No.", "Status", "Vendor Name", "ro_selection", "branch_name", "Category", "Name", "Pending With", "vehicle_no", "Utr Number"]:
+        if col not in df.columns:
+            df[col] = ""
+        df[col] = df[col].fillna("").astype(str).str.strip()
+
+    if "RO Name" not in df.columns:
+        df["RO Name"] = df["ro_selection"].str.upper().replace("", "UNASSIGNED")
     else:
-        up_zip = st.file_uploader("Upload Monthly Util.zip", type=["zip"])
-        if up_zip is not None:
-            dly_s, mcd_s = load_from_uploaded_zip(up_zip.getvalue(), div30_tuple)
+        df["RO Name"] = df["RO Name"].fillna("UNASSIGNED").astype(str).str.strip().str.upper()
 
-dly_s, mcd_s = ensure_south_schema(dly_s, mcd_s)
-
-if dly_s.empty and mcd_s.empty:
-    st.info("Upload Monthly Util.zip from the left sidebar to load data.")
-    st.stop()
-
-# ------------------------------------------------------------------
-# HEADER + FULL SCREEN TOGGLE
-# ------------------------------------------------------------------
-h_c1, h_c2 = st.columns([5.2, 1.0])
-h_c1.title("South Zone Contract Vehicle Review")
-full_screen = h_c2.toggle("Full-Screen Tables", value=False)
-tbl_h = 620 if full_screen else 400
-
-# ------------------------------------------------------------------
-# TOP CASCADING FILTER BAR (PERIOD, RO, BRANCH, LH WISE, VEHICLE MODEL, SEARCH)
-# ------------------------------------------------------------------
-f_c1, f_c2, f_c3, f_c4, f_c5, f_c6, f_c7 = st.columns([1.25, 0.85, 1.2, 0.9, 1.15, 1.1, 1.0])
-periods = ["Both Months (Combined)"] + sorted(set(dly_s["Period"].dropna().unique()) | set(mcd_s["Period"].dropna().unique()))
-sel_period = f_c1.selectbox("Period", periods, index=len(periods) - 1)
-sel_ro = f_c2.selectbox("RO", ["ALL SOUTH"] + SOUTH_ROS, index=0)
-
-_tmp_b = dly_s if (sel_ro == "ALL SOUTH" or dly_s.empty) else dly_s[dly_s["VendorRO"] == sel_ro]
-br_opts = ["ALL BRANCHES"] + (sorted(_tmp_b["VendorBranch"].dropna().unique().tolist()) if not _tmp_b.empty else [])
-sel_branch = f_c3.selectbox("Branch", br_opts, index=0)
-
-sel_lh = f_c4.selectbox("LH Wise", ["ALL", "National", "Zonal", "Regional", "Feeder"], index=0, help="Feeder includes Feeder, CO-LOADER, OFD, and PickUp")
-
-# Cascading Route Pair filter from MCD / Route Lookup (includes BWNDLH-CHIH, BLRSH-DELAP, BWNDLH-HYDH, Zonal & Regional routes!)
-_tmp_rp = mcd_s.copy()
-if not _tmp_rp.empty:
-    if sel_period != "Both Months (Combined)":
-        _tmp_rp = _tmp_rp[_tmp_rp["Period"] == sel_period]
-    if sel_ro != "ALL SOUTH":
-        _tmp_rp = _tmp_rp[(_tmp_rp["Origin_RO"] == sel_ro) | (_tmp_rp["Dest_RO"] == sel_ro) | (_tmp_rp["VendorRO"] == sel_ro)]
-    if sel_lh != "ALL":
-        _tmp_rp = _tmp_rp[_tmp_rp["LH_Group"] == sel_lh]
-    if sel_branch != "ALL BRANCHES":
-        _bc = sel_branch.split("-")[0].strip()
-        _tmp_rp = _tmp_rp[(_tmp_rp["Origin"] == _bc) | (_tmp_rp["Dest"] == _bc) | (_tmp_rp["VendorBranch"] == sel_branch)]
-rp_opts = ["ALL ROUTES"] + (sorted(_tmp_rp["Route_Pair"].dropna().unique().tolist()) if not _tmp_rp.empty else [])
-sel_route_pair = f_c5.selectbox("Route Pair", rp_opts, index=0, help="Trip-wise Route Pairs (e.g. BWNDLH-CHIH, BLRSH-DELAP, BWNDLH-HYDH)")
-
-_tmp_m = _tmp_b if (sel_branch == "ALL BRANCHES" or _tmp_b.empty) else _tmp_b[_tmp_b["VendorBranch"] == sel_branch]
-mod_opts = ["ALL MODELS"] + (sorted(_tmp_m["VehicleModel"].dropna().unique().tolist()) if not _tmp_m.empty else [])
-sel_model = f_c6.selectbox("Vehicle Model", mod_opts, index=0)
-
-q_search = f_c7.text_input("Search", placeholder="Veh / Vendor / Route").strip().upper()
-
-# Apply Filters cleanly to BOTH dly_f AND mcd_f (100% empty-safe)
-dly_f = dly_s.copy()
-mcd_f = mcd_s.copy()
-if sel_period != "Both Months (Combined)":
-    if not dly_f.empty: dly_f = dly_f[dly_f["Period"] == sel_period]
-    if not mcd_f.empty: mcd_f = mcd_f[mcd_f["Period"] == sel_period]
-if sel_ro != "ALL SOUTH":
-    if not dly_f.empty: dly_f = dly_f[dly_f["VendorRO"] == sel_ro]
-    if not mcd_f.empty: mcd_f = mcd_f[(mcd_f["Origin_RO"] == sel_ro) | (mcd_f["Dest_RO"] == sel_ro) | (mcd_f["VendorRO"] == sel_ro)]
-if sel_branch != "ALL BRANCHES":
-    if not dly_f.empty: dly_f = dly_f[dly_f["VendorBranch"] == sel_branch]
-    br_code = sel_branch.split("-")[0].strip()
-    if not mcd_f.empty: mcd_f = mcd_f[(mcd_f["Origin"] == br_code) | (mcd_f["Dest"] == br_code) | (mcd_f["VendorBranch"] == sel_branch)]
-if sel_lh != "ALL":
-    if not dly_f.empty: dly_f = dly_f[dly_f["LH_Group"] == sel_lh]
-    if not mcd_f.empty: mcd_f = mcd_f[mcd_f["LH_Group"] == sel_lh]
-if sel_route_pair != "ALL ROUTES":
-    if not mcd_f.empty: mcd_f = mcd_f[mcd_f["Route_Pair"] == sel_route_pair]
-    kept_rp_v = set(mcd_f["VehicleNo"].unique()) if not mcd_f.empty else set()
-    if not dly_f.empty: dly_f = dly_f[dly_f["VehicleNo"].isin(kept_rp_v)]
-if sel_model != "ALL MODELS":
-    if not dly_f.empty: dly_f = dly_f[dly_f["VehicleModel"] == sel_model]
-    kept_v = set(dly_f["VehicleNo"].unique()) if not dly_f.empty else set()
-    if not mcd_f.empty: mcd_f = mcd_f[mcd_f["VehicleNo"].isin(kept_v)]
-if q_search:
-    if not dly_f.empty:
-        dly_f = dly_f[dly_f["VehicleNo"].str.contains(q_search, na=False, regex=False) | dly_f["VendorName"].str.contains(q_search, na=False, regex=False) | dly_f["VendorBranch"].str.contains(q_search, na=False, regex=False)]
-    if not mcd_f.empty:
-        mcd_f = mcd_f[mcd_f["VehicleNo"].str.contains(q_search, na=False, regex=False) | mcd_f["VendorName"].str.contains(q_search, na=False, regex=False) | mcd_f["Final_Route"].str.contains(q_search, na=False, regex=False) | mcd_f["Route_Pair"].str.contains(q_search, na=False, regex=False)]
-
-# Unified Hybrid Tables (Zero 0-bug for National LH!)
-uni_df = build_unified_vehicle_table(dly_f, mcd_f)
-rdb_df = build_rate_disparity_table(uni_df)
-tw_df = build_tripwise_pair_table(mcd_f)
-handoff_cols = ["VehicleNo", "VendorRO", "VendorBranch", "VehicleModel", "VehicleCapacity", "TotalWt", "Date", "VendorName", "Primary_Type", "ContractType", "ContractCost", "Period"]
-handoff_df = dly_f[dly_f["Missing_Contract"]].sort_values("TotalWt", ascending=False)[handoff_cols].reset_index(drop=True) if not dly_f.empty else pd.DataFrame(columns=handoff_cols)
-
-# Top Executive KPI Strip (100% Unified Hybrid — National LH Included!)
-k1, k2, k3, k4, k5, k6 = st.columns(6)
-tot_v = int(uni_df["VehicleNo"].nunique()) if not uni_df.empty else 0
-tot_ven = int(uni_df["Vendor"].nunique()) if not uni_df.empty else 0
-crit_v = int(uni_df.loc[uni_df["Util_Pct"] < 35.0, "VehicleNo"].nunique()) if not uni_df.empty else 0
-low_v = int(uni_df.loc[uni_df["Util_Pct"] < 60.0, "VehicleNo"].nunique()) if not uni_df.empty else 0
-h_util = (uni_df["Total_Wt"].sum() / uni_df["Total_Cap"].sum() * 100.0) if (not uni_df.empty and uni_df["Total_Cap"].sum() > 0) else 0.0
-h_cpk = (uni_df["Total_Cost"].sum() / uni_df["Total_Wt"].sum()) if (not uni_df.empty and uni_df["Total_Wt"].sum() > 0) else 0.0
-sav_tot = int(rdb_df["Est Monthly Saving (Rs)"].sum()) if not rdb_df.empty else 0
-
-k1.metric("Unique Vehicles", f"{tot_v:,}")
-k2.metric("Unique Vendors", f"{tot_ven:,}")
-k3.metric("Critical (<35%) / Low (<60%)", f"{crit_v:,} / {low_v:,}")
-k4.metric("Overall Util %", f"{h_util:.1f}%")
-k5.metric("Overall CPK", f"₹{h_cpk:.2f}/kg")
-k6.metric("Rate Gap Saving", f"₹{sav_tot/1e5:.2f} L/mo")
-
-filter_title, filter_tag = build_filter_meta(sel_period, sel_ro, sel_branch, sel_lh, sel_route_pair, sel_model, q_search)
-filter_sig = (sel_period, sel_ro, sel_branch, sel_lh, sel_route_pair, sel_model, q_search)
-
-# Build Summary Tables once (100% synced with active filters!)
-if not uni_df.empty:
-    ov_ro = uni_df.groupby("VendorRO").agg(
-        Total_Vehs=("VehicleNo", "nunique"),
-        Critical_35=("Util_Pct", lambda s: int((s < 35.0).sum())),
-        Low_60=("Util_Pct", lambda s: int((s < 60.0).sum())),
-        Watch_60_80=("Util_Pct", lambda s: int(((s >= 60.0) & (s < 80.0)).sum())),
-        Good_80=("Util_Pct", lambda s: int((s >= 80.0).sum())),
-        High_CPK_5=("CPK", lambda s: int((s > 5.0).sum())),
-        Total_Wt=("Total_Wt", "sum"),
-        Total_Cap=("Total_Cap", "sum"),
-        Total_Cost=("Total_Cost", "sum"),
-    ).reset_index()
-    ov_ro["Util_Pct"] = np.where(ov_ro["Total_Cap"] > 0, (ov_ro["Total_Wt"] / ov_ro["Total_Cap"] * 100.0).round(1), 0.0)
-    ov_ro["CPK"] = np.where(ov_ro["Total_Wt"] > 0, (ov_ro["Total_Cost"] / ov_ro["Total_Wt"]).round(2), 0.0)
-    if not rdb_df.empty:
-        rsav = rdb_df.groupby("RO")["Est Monthly Saving (Rs)"].sum().reset_index().rename(columns={"RO": "VendorRO", "Est Monthly Saving (Rs)": "Rate_Gap_Saving"})
-        ov_ro = ov_ro.merge(rsav, on="VendorRO", how="left")
-        ov_ro["Rate_Gap_Saving"] = ov_ro["Rate_Gap_Saving"].fillna(0).astype(int)
+    if "Zone" not in df.columns:
+        df["Zone"] = df["RO Name"].map(ro_z_map).fillna("OTHER")
     else:
-        ov_ro["Rate_Gap_Saving"] = 0
-    ov_ro["Total Wt (kg)"] = ov_ro["Total_Wt"].round(0).astype(int)
-    ov_ro["Total Cap (kg)"] = ov_ro["Total_Cap"].round(0).astype(int)
-    ov_ro["Total Cost"] = ov_ro["Total_Cost"].round(0).astype(int)
-    ov_ro = ov_ro.rename(columns={
-        "VendorRO": "RO", "Util_Pct": "Util %", "Critical_35": "Critical (<35%)",
-        "Low_60": "Low (<60%)", "High_CPK_5": "High CPK (>₹5)", "Good_80": "Good (>=80%)",
-        "Total_Vehs": "Total Vehs", "Rate_Gap_Saving": "Rate Gap Saving",
-    })
-    ov_ro = ov_ro[["RO", "Util %", "CPK", "Critical (<35%)", "Low (<60%)", "High CPK (>₹5)", "Rate Gap Saving", "Total Cost", "Total Vehs", "Good (>=80%)", "Total Wt (kg)", "Total Cap (kg)"]].sort_values("Util %").reset_index(drop=True)
+        df["Zone"] = df["Zone"].fillna("OTHER").astype(str).str.strip().str.upper()
 
-    ov_lh = uni_df.groupby("LH_Group").agg(
-        Total_Vehs=("VehicleNo", "nunique"),
-        Critical_35=("Util_Pct", lambda s: int((s < 35.0).sum())),
-        Low_60=("Util_Pct", lambda s: int((s < 60.0).sum())),
-        High_CPK_5=("CPK", lambda s: int((s > 5.0).sum())),
-        Total_Wt=("Total_Wt", "sum"),
-        Total_Cap=("Total_Cap", "sum"),
-        Total_Cost=("Total_Cost", "sum"),
-    ).reset_index()
-    ov_lh["Util %"] = np.where(ov_lh["Total_Cap"] > 0, (ov_lh["Total_Wt"] / ov_lh["Total_Cap"] * 100.0).round(1), 0.0)
-    ov_lh["CPK"] = np.where(ov_lh["Total_Wt"] > 0, (ov_lh["Total_Cost"] / ov_lh["Total_Wt"]).round(2), 0.0)
-    ov_lh["Total Wt (kg)"] = ov_lh["Total_Wt"].round(0).astype(int)
-    ov_lh["Total Cap (kg)"] = ov_lh["Total_Cap"].round(0).astype(int)
-    ov_lh["Total Cost"] = ov_lh["Total_Cost"].round(0).astype(int)
-    ov_lh = ov_lh.rename(columns={
-        "LH_Group": "LH Group", "Critical_35": "Critical (<35%)", "Low_60": "Low (<60%)",
-        "High_CPK_5": "High CPK (>₹5)", "Total_Vehs": "Total Vehs",
-    })
-    ov_lh = ov_lh[["LH Group", "Util %", "CPK", "Critical (<35%)", "Low (<60%)", "High CPK (>₹5)", "Total Cost", "Total Vehs", "Total Wt (kg)", "Total Cap (kg)"]].sort_values("Util %").reset_index(drop=True)
+    df["Status_Clean"] = df["Status"].str.upper()
+    df["Is_Excluded"] = df["Status_Clean"].isin(EXCLUDED_STATUSES)
+    excluded_cnt = int(df["Is_Excluded"].sum())
+    df = df[~df["Is_Excluded"]].copy()
 
-    mod_piv = uni_df.pivot_table(index="VehicleModel", columns="VendorRO", values="VehicleNo", aggfunc="nunique", fill_value=0)
-    ro_cols_present = [c for c in SOUTH_ROS if c in mod_piv.columns]
-    mu = uni_df.groupby("VehicleModel").agg(
-        Cap_Disp=("Cap", lambda s: " / ".join(f"{int(c):,}" for c in sorted({int(round(x)) for x in s.dropna() if x > 0})) or "-"),
-        Total_Vehicles=("VehicleNo", "nunique"),
-        Unique_Vendors=("Vendor", "nunique"),
-        Fail_Vehs=("Util_Pct", lambda s: int((s < 60.0).sum())),
-        W=("Total_Wt", "sum"), C=("Total_Cap", "sum"), Cost=("Total_Cost", "sum"),
+    df["Payment Group"] = df["Status_Clean"].apply(map_pay_group)
+    df["Bill Uploader"] = df["Name"].replace("", "Unassigned")
+    df["Branch"] = df["branch_name"].replace("", "—")
+
+    for nc in ["Amount", "Net Payable Amount", "Balance Payable Amount"]:
+        if nc not in df.columns:
+            df[nc] = 0.0
+        df[nc] = pd.to_numeric(df[nc], errors="coerce").fillna(0.0).round(0).astype(int)
+
+    # Parse Dates cleanly
+    inv_dt = pd.to_datetime(df.get("Invoice Date", ""), dayfirst=True, errors="coerce")
+    sub_dt = pd.to_datetime(df.get("Submitted At", ""), dayfirst=True, errors="coerce")
+    base_dt = sub_dt.fillna(inv_dt)
+    df["Invoice Month"] = inv_dt.dt.strftime("%b-%Y").fillna("Unknown")
+
+    # Days Pending (for non-paid bills, from Submitted/Invoice date to max date in dataset)
+    ref_today = base_dt.max() if base_dt.notna().any() else pd.Timestamp.today()
+    raw_days = (ref_today - base_dt).dt.days.fillna(0).clip(lower=0).astype(int)
+    df["Days Pending"] = np.where(df["Status_Clean"] == "PAID", 0, raw_days).astype(int)
+
+    df["Aging Bucket"] = np.where(
+        df["Status_Clean"] == "PAID", "Paid",
+        np.where(df["Days Pending"] <= 7, "0-7 Days",
+                 np.where(df["Days Pending"] <= 15, "8-15 Days",
+                          np.where(df["Days Pending"] <= 30, "16-30 Days", "30+ Days (Critical)"))),
     )
-    mod_piv["Cap (kg)"] = mu["Cap_Disp"]
-    mod_piv["Util %"] = np.where(mu["C"] > 0, (mu["W"] / mu["C"] * 100.0).round(1), 0.0)
-    mod_piv["CPK"] = np.where(mu["W"] > 0, (mu["Cost"] / mu["W"]).round(2), 0.0)
-    mod_piv["Fail Vehs"] = mu["Fail_Vehs"].astype(int)
-    mod_piv["Total Vehs"] = mu["Total_Vehicles"].astype(int)
-    mod_piv["Vendors"] = mu["Unique_Vendors"].astype(int)
-    mod_piv["Total Cost"] = mu["Cost"].round(0).astype(int)
-    mod_piv["Total Wt (kg)"] = mu["W"].round(0).astype(int)
-    mod_piv = mod_piv.reset_index().rename(columns={"VehicleModel": "Vehicle Model"})
-    mod_piv = mod_piv[["Vehicle Model", "Cap (kg)", "Util %", "CPK", "Fail Vehs", "Total Vehs", "Vendors", "Total Cost", "Total Wt (kg)"] + ro_cols_present]
-    mod_piv = mod_piv.sort_values(["Fail Vehs", "Util %"], ascending=[False, True]).reset_index(drop=True)
-else:
-    ov_ro = pd.DataFrame()
-    ov_lh = pd.DataFrame()
-    mod_piv = pd.DataFrame()
 
-def _build_full_filtered_sheets():
-    sh = {
-        "0_RO_Health_Summary": (ov_ro, f"RO Health Summary ({filter_title})"),
-        "0B_LH_Summary": (ov_lh, f"LH-Wise Summary ({filter_title})"),
-        "1_Model_Summary": (mod_piv, f"Vehicle Model Summary ({filter_title})"),
-        "2_All_Vehicles": (disp_uni(uni_df), f"All Filtered Vehicles ({filter_title})"),
-        "3_Rate_Gaps": (rdb_df, f"Same-Branch Rate Gaps ({filter_title})"),
-        "4_Tripwise_LH": (tw_df.rename(columns={"Cap_Int": "Cap (kg)", "Carried_Wt": "Carried Wt (kg)", "Total_Cap": "Total Cap (kg)"}), f"Trip-wise Linehaul ({filter_title})"),
-        "5_Missing_Contracts": (handoff_df.rename(columns={"TotalWt": "Total Wt (kg)", "VehicleCapacity": "Cap (kg)"}), f"Missing ERP Contracts ({filter_title})"),
-    }
-    raw_d = format_raw_daily_logical(dly_f)
-    if not raw_d.empty:
-        sh["6_Raw_Daily_Data"] = (raw_d, f"Raw Daily Data — Logical Order ({filter_title})")
-    raw_m = format_raw_mcd_logical(mcd_f)
-    if not raw_m.empty:
-        sh["7_Raw_MCD_Trips"] = (raw_m, f"Raw MCD Trips — Logical Order ({filter_title})")
-    return sh
-
-# Active Filter Strip + Fast On-Demand Full Filtered Excel (with Logical Raw Data!)
-af_c1, af_c2 = st.columns([4.1, 1.9])
-af_c1.caption(f"Active Filter: **{filter_title}**")
-render_excel_download_box(
-    af_c2, "Full Filtered Excel",
-    f"South_Filtered_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
-    _build_full_filtered_sheets, "full_top", filter_sig, btn_type="primary",
-)
-
-tab0, tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
-    "0. Overall Summary",
-    "1. Fleet & Model Counts",
-    "2. Low Util & High CPK",
-    "3. Same-Branch Rate Gaps",
-    "4. Trip-wise Linehaul",
-    "5. Missing ERP Contracts",
-    "6. Hindi Notes & Excel",
-])
-
-# ------------------------------------------------------------------
-# TAB 0: OVERALL EXECUTIVE DECISION-MAKING SUMMARY
-# ------------------------------------------------------------------
-with tab0:
-    if uni_df.empty:
-        st.info("No vehicles match the active filters.")
-    else:
-        t0_h1, t0_h2 = st.columns([4.5, 1.5])
-        t0_h1.subheader("RO-wise Health Matrix (Critical / Low / High CPK / Saving)")
-        def _t0_sheets():
-            sh = {
-                "RO_Health_Matrix": (ov_ro, f"South RO Health Matrix ({filter_title})"),
-                "LH_Group_Summary": (ov_lh, f"LH-Wise Summary ({filter_title})"),
-            }
-            rd = format_raw_daily_logical(dly_f)
-            if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Raw Daily Data ({filter_title})")
-            rm = format_raw_mcd_logical(mcd_f)
-            if not rm.empty: sh["Raw_MCD_Trips"] = (rm, f"Raw MCD Trips ({filter_title})")
-            return sh
-        render_excel_download_box(t0_h2, "Tab 0 Excel", f"Tab0_Overall_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t0_sheets, "tab0", filter_sig)
-        render_exec_html_table(
-            ov_ro, height=260, util_cols=["Util %"], cpk_cols=["CPK"],
-            fail_cols=["Critical (<35%)", "Low (<60%)", "High CPK (>₹5)"], saving_cols=["Rate Gap Saving"],
+    # Combine key remarks into single clean column
+    rem_cols = [c for c in ["Finance Revert Remarks 1", "Approver Revert Remarks", "Approver Remarks", "Invoice remarks"] if c in df.columns]
+    if rem_cols:
+        df["Remarks"] = df[rem_cols].fillna("").astype(str).apply(
+            lambda r: " | ".join(x.strip() for x in r if x.strip() and x.strip().lower() not in ("nan", "none"))[:120] or "—",
+            axis=1,
         )
-
-        st.markdown("---")
-        st.subheader("LH-Wise Summary (National / Zonal / Regional / Feeder)")
-        render_exec_html_table(
-            ov_lh, height=260, util_cols=["Util %"], cpk_cols=["CPK"],
-            fail_cols=["Critical (<35%)", "Low (<60%)", "High CPK (>₹5)"],
-        )
-
-        st.markdown("---")
-        st.subheader("Top 5 Immediate Action Vehicles (Critical <35% & Highest Cost)")
-        top5_crit = uni_df[uni_df["Util_Pct"] < 35.0].sort_values("Total_Cost", ascending=False).head(5)[
-            ["VehicleNo", "VendorRO", "VendorBranch", "VehicleModel", "Cap", "Util_Pct", "CPK", "Total_Cost", "Rate", "Vendor", "LH_Group"]
-        ]
-        if not top5_crit.empty:
-            render_exec_html_table(disp_uni(top5_crit), height=280, util_cols=["Util %"], cpk_cols=["CPK"])
-        else:
-            st.success("Zero Critical (<35%) vehicles in active filter!")
-
-# ------------------------------------------------------------------
-# TAB 1: FLEET & MODEL COUNTS
-# ------------------------------------------------------------------
-with tab1:
-    if uni_df.empty:
-        st.info("No records match the active filters.")
     else:
-        t1_h1, t1_h2 = st.columns([4.5, 1.5])
-        t1_h1.subheader("Vehicle Model-wise Summary (Click row to see Route Pair / Branch & Vehicles)")
-        def _t1_sheets():
-            sh = {"Model_Summary": (mod_piv, f"Vehicle Model Summary ({filter_title})")}
-            rd = format_raw_daily_logical(dly_f)
-            if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Raw Daily Data ({filter_title})")
-            rm = format_raw_mcd_logical(mcd_f)
-            if not rm.empty: sh["Raw_MCD_Trips"] = (rm, f"Raw MCD Trips ({filter_title})")
-            return sh
-        render_excel_download_box(t1_h2, "Tab 1 Excel", f"Tab1_Model_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t1_sheets, "tab1", filter_sig)
-        st_mod = style_table(mod_piv, util_cols=["Util %"], cpk_cols=["CPK"], fail_cols=["Fail Vehs"])
-        ev_mod = st.dataframe(st_mod, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
-        if ev_mod and ev_mod.selection.rows and ev_mod.selection.rows[0] < len(mod_piv):
-            picked_mod = mod_piv.iloc[ev_mod.selection.rows[0]]["Vehicle Model"]
-            st.info(f"Vehicles under Model: {picked_mod}")
-            sub_mod_raw = uni_df[uni_df["VehicleModel"] == picked_mod].reset_index(drop=True)
-            sub_mod = disp_uni(sub_mod_raw)
-            render_exec_html_table(sub_mod, height=360, util_cols=["Util %"], cpk_cols=["CPK"], status_cols=["Status"])
-            def _t1_dd_sheets():
-                _vset = set(sub_mod_raw["VehicleNo"].unique())
-                sh = {"Model_Vehicles": (sub_mod, f"{picked_mod} ({filter_title})")}
-                rd = format_raw_daily_logical(dly_f, veh_set=_vset)
-                if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Raw Daily Data — {picked_mod} ({filter_title})")
-                rm = format_raw_mcd_logical(mcd_f, veh_set=_vset)
-                if not rm.empty: sh["Raw_MCD_Trips"] = (rm, f"Raw MCD Trips — {picked_mod} ({filter_title})")
-                return sh
-            render_excel_download_box(
-                st, f"{picked_mod} Excel",
-                f"Model_{re.sub(r'[^A-Za-z0-9]+', '_', picked_mod).strip('_')[:20]}_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
-                _t1_dd_sheets, "tab1_dd", (filter_sig, picked_mod),
-            )
+        df["Remarks"] = "—"
 
-# ------------------------------------------------------------------
-# TAB 2: LOW UTIL & HIGH CPK (ZERO KEYERROR + INCLUDES NATIONAL/ZONAL!)
-# ------------------------------------------------------------------
-with tab2:
-    f1, f2, f3 = st.columns([2.0, 1.8, 1.5])
-    status_pick = f1.selectbox("Filter by Status:", ["ALL", "CRITICAL (<35%)", "LOW (<60%)", "WATCH (60-80%)", "GOOD (>=80%)"])
-    cpk_only = f2.checkbox("Show only High CPK (> ₹5/kg)", value=False)
+    return df.reset_index(drop=True), raw_total, excluded_cnt
 
-    vd_show = uni_df.copy()
-    if not vd_show.empty:
-        if status_pick != "ALL" and "Status" in vd_show.columns:
-            vd_show = vd_show[vd_show["Status"] == status_pick]
-        if cpk_only and "CPK" in vd_show.columns:
-            vd_show = vd_show[vd_show["CPK"] > 5.0]
 
-    t2_extra = f" | Status: {status_pick}" if status_pick != "ALL" else ""
-    t2_extra += " | CPK > Rs.5" if cpk_only else ""
-    t2_tag = filter_tag + (f"_{status_pick.split()[0]}" if status_pick != "ALL" else "") + ("_HighCPK" if cpk_only else "")
-    def _t2_sheets():
-        _vset = set(vd_show["VehicleNo"].unique()) if not vd_show.empty else set()
-        sh = {"Vehicles_Util_CPK": (disp_uni(vd_show), f"Vehicle Utilization & CPK ({filter_title}{t2_extra})")}
-        rd = format_raw_daily_logical(dly_f, veh_set=_vset)
-        if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Matched Raw Daily Data ({filter_title}{t2_extra})")
-        rm = format_raw_mcd_logical(mcd_f, veh_set=_vset)
-        if not rm.empty: sh["Raw_MCD_Trips"] = (rm, f"Matched Raw MCD Trips ({filter_title}{t2_extra})")
-        return sh
-    render_excel_download_box(f3, "Tab 2 Excel", f"Tab2_Vehicles_{t2_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t2_sheets, "tab2", (filter_sig, status_pick, cpk_only))
-    if vd_show.empty:
-        st.info("No vehicles match this Status / CPK filter.")
+@st.cache_data(show_spinner=False)
+def load_prebuilt_payment(_v=CACHE_VER):
+    df_raw = pd.read_csv("payment_data.csv.gz", low_memory=False)
+    return prepare_payment_frame(df_raw)
+
+
+@st.cache_data(show_spinner="Reading Uploaded Payment File...")
+def load_uploaded_payment(file_bytes, file_name, _v=CACHE_VER):
+    if file_name.lower().endswith(".zip"):
+        with zipfile.ZipFile(io.BytesIO(file_bytes), "r") as z:
+            xlsx_list = [n for n in z.namelist() if n.lower().endswith(".xlsx") and not os.path.basename(n).startswith("~$")]
+            if not xlsx_list:
+                return pd.DataFrame(), 0, 0
+            df_raw = fast_read_payment_xlsx(io.BytesIO(z.read(xlsx_list[0])))
+    elif file_name.lower().endswith(".csv") or file_name.lower().endswith(".gz"):
+        df_raw = pd.read_csv(io.BytesIO(file_bytes), low_memory=False)
     else:
-        st_vd = style_table(disp_uni(vd_show), util_cols=["Util %"], cpk_cols=["CPK"], status_cols=["Status"])
-        ev_vd = st.dataframe(st_vd, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
-        if ev_vd and ev_vd.selection.rows and ev_vd.selection.rows[0] < len(vd_show):
-            row_v = vd_show.iloc[ev_vd.selection.rows[0]]
-            picked_v = row_v["VehicleNo"]
-            st.info(f"Raw History — {picked_v} ({row_v['Mode']})")
-            if row_v["Mode"] == "Trip-wise":
-                raw_v = format_raw_mcd_logical(mcd_f, veh_set={picked_v})
-                render_exec_html_table(raw_v, height=340, util_cols=["Util %"], cpk_cols=["CPK (₹/kg)"])
+        df_raw = fast_read_payment_xlsx(io.BytesIO(file_bytes))
+    return prepare_payment_frame(df_raw)
+
+
+# ------------------------------------------------------------------
+# STYLING & EXECUTIVE HTML + EXCEL 2013 WRITERS
+# ------------------------------------------------------------------
+def _style_bucket_cell(val):
+    s = str(val or "").upper()
+    if "HOLD" in s or "DRAFT" in s or "30+" in s:
+        return "background-color: #FEE2E2; color: #991B1B; font-weight: 700; text-align: center;"
+    if "PENDING" in s and "PAID" not in s:
+        return "background-color: #FEF3C7; color: #92400E; font-weight: 600; text-align: center;"
+    if "PAID" in s or "0-7" in s:
+        return "background-color: #DCFCE7; color: #166534; font-weight: 700; text-align: center;"
+    return "text-align: center;"
+
+
+def _style_days(val):
+    try:
+        v = float(val)
+        if v > 30:
+            return "background-color: #FECACA; color: #7F1D1D; font-weight: 700; text-align: center;"
+        if v > 15:
+            return "background-color: #FEE2E2; color: #991B1B; font-weight: 700; text-align: center;"
+        if v > 7:
+            return "background-color: #FEF3C7; color: #92400E; font-weight: 600; text-align: center;"
+        return "background-color: #DCFCE7; color: #166534; font-weight: 600; text-align: center;"
+    except Exception:
+        return "text-align: center;"
+
+
+def style_pay_df(df, status_cols=None, days_cols=None):
+    styler = df.style.set_properties(**{"text-align": "center"})
+    styler = styler.set_table_styles([{"selector": "th", "props": [("text-align", "center")]}])
+    for c in (status_cols or []):
+        if c in df.columns:
+            styler = styler.map(_style_bucket_cell, subset=[c])
+    for c in (days_cols or []):
+        if c in df.columns:
+            styler = styler.map(_style_days, subset=[c])
+    auto_fmt = {}
+    for col in df.columns:
+        if pd.api.types.is_numeric_dtype(df[col]) and not pd.api.types.is_bool_dtype(df[col]):
+            cl = str(col).lower()
+            if any(k in cl for k in ("amount", "payable", "balance", "spend", "value")):
+                auto_fmt[col] = "₹{:,.0f}"
             else:
-                raw_v = format_raw_daily_logical(dly_f, veh_set={picked_v})
-                render_exec_html_table(raw_v, height=340, util_cols=["Util %"], cpk_cols=["CPK (₹/kg)"])
+                auto_fmt[col] = "{:,.0f}"
+    if auto_fmt:
+        styler = styler.format(auto_fmt, na_rep="-")
+    return styler
 
-# ------------------------------------------------------------------
-# TAB 3: SAME-BRANCH RATE GAPS
-# ------------------------------------------------------------------
-with tab3:
-    t3_h1, t3_h2 = st.columns([4.5, 1.5])
-    t3_h1.subheader("Same-Branch Rate Gaps (Highest Monthly Saving First)")
-    if rdb_df.empty:
-        st.success("No same-branch rate differences found in active filter.")
+
+def render_pay_html_table(df, height=380, status_cols=None, days_cols=None):
+    if df is None or df.empty:
+        st.info("No records available.")
+        return
+    s_set = set(status_cols or [])
+    d_set = set(days_cols or [])
+    ths = "".join(f"<th>{_html.escape(str(c))}</th>" for c in df.columns)
+    rows_html = []
+    for _, row in df.iterrows():
+        tds = []
+        for col in df.columns:
+            val = row[col]
+            cl = str(col).lower()
+            st_css = _style_bucket_cell(val) if col in s_set else (_style_days(val) if col in d_set else "")
+            if pd.isna(val):
+                disp = "-"
+            elif isinstance(val, (int, float, np.integer, np.floating)) and not isinstance(val, bool):
+                fv = float(val)
+                disp = f"₹{fv:,.0f}" if any(k in cl for k in ("amount", "payable", "balance", "value")) else f"{fv:,.0f}"
+            else:
+                disp = str(val)
+            tds.append(f'<td style="{st_css}">{_html.escape(disp)}</td>' if st_css else f"<td>{_html.escape(disp)}</td>")
+        rows_html.append("<tr>" + "".join(tds) + "</tr>")
+    max_h = min(int(height), 52 + 36 * len(df))
+    st.markdown(
+        f'<div class="exec-tbl-wrap" style="max-height:{max_h}px;">'
+        f'<table class="exec-tbl"><thead><tr>{ths}</tr></thead><tbody>{"".join(rows_html)}</tbody></table></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def format_detailed_invoices_logical(df_in):
+    """Logical column order: Identity -> Status/Aging -> Money -> Vendor/RO/Category -> Dates/Metadata at back."""
+    if df_in is None or df_in.empty:
+        return pd.DataFrame()
+    spec = [
+        ("Invoice Id", "Invoice Id"),
+        ("Bill No.", "Bill No."),
+        ("Payment Group", "Payment Bucket"),
+        ("Status_Clean", "ERP Status"),
+        ("Days Pending", "Days Pending"),
+        ("Aging Bucket", "Aging Bucket"),
+        ("Amount", "Bill Amount (₹)"),
+        ("Net Payable Amount", "Net Payable (₹)"),
+        ("Balance Payable Amount", "Balance Payable (₹)"),
+        ("Vendor Name", "Vendor"),
+        ("RO Name", "RO"),
+        ("Branch", "Branch"),
+        ("Zone", "Zone"),
+        ("Category", "Category"),
+        ("Invoice Month", "Invoice Month"),
+        ("Pending With", "Pending With"),
+        ("Bill Uploader", "Bill Uploader"),
+        ("Remarks", "Remarks"),
+        ("Invoice Date", "Invoice Date"),
+        ("Submitted At", "Submitted At"),
+        ("vehicle_no", "Vehicle No"),
+        ("Utr Number", "UTR Number"),
+    ]
+    keep = [c for c, _ in spec if c in df_in.columns]
+    out = df_in[keep].rename(columns=dict(spec)).copy()
+    return out.reset_index(drop=True)
+
+
+def _write_pay_sheet_2013(writer, df_in, sheet_name, title_txt):
+    wb = writer.book
+    safe_name = str(sheet_name)[:31]
+    ws = wb.add_worksheet(safe_name)
+    writer.sheets[safe_name] = ws
+
+    f_title = wb.add_format({"bold": True, "font_size": 13, "font_color": "#FFFFFF", "bg_color": "#1B365D", "align": "center", "valign": "vcenter"})
+    f_hdr   = wb.add_format({"bold": True, "font_size": 10, "font_color": "#FFFFFF", "bg_color": "#1B365D", "border": 1, "border_color": "#CBD5E1", "align": "center", "valign": "vcenter", "text_wrap": True})
+    f_txt   = wb.add_format({"border": 1, "border_color": "#94A3B8", "align": "center", "valign": "vcenter"})
+    f_int   = wb.add_format({"border": 1, "border_color": "#94A3B8", "align": "center", "valign": "vcenter", "num_format": "#,##0"})
+    f_inr   = wb.add_format({"border": 1, "border_color": "#94A3B8", "align": "center", "valign": "vcenter", "num_format": "₹#,##0"})
+    f_txt_z = wb.add_format({"border": 1, "border_color": "#94A3B8", "bg_color": "#F8FAFC", "align": "center", "valign": "vcenter"})
+    f_int_z = wb.add_format({"border": 1, "border_color": "#94A3B8", "bg_color": "#F8FAFC", "align": "center", "valign": "vcenter", "num_format": "#,##0"})
+    f_inr_z = wb.add_format({"border": 1, "border_color": "#94A3B8", "bg_color": "#F8FAFC", "align": "center", "valign": "vcenter", "num_format": "₹#,##0"})
+    cf_fail = wb.add_format({"bg_color": "#FEE2E2", "font_color": "#991B1B", "bold": True})
+    cf_warn = wb.add_format({"bg_color": "#FEF3C7", "font_color": "#92400E", "bold": True})
+    cf_good = wb.add_format({"bg_color": "#DCFCE7", "font_color": "#166534", "bold": True})
+
+    if df_in is None or df_in.empty:
+        ws.write(0, 0, "No Data Available", f_hdr)
+        return
+
+    df = df_in.reset_index(drop=True).copy()
+    ws.merge_range(0, 0, 0, max(len(df.columns) - 1, 0), title_txt, f_title)
+    ws.set_row(0, 26); ws.set_row(1, 26)
+    for ci, cname in enumerate(df.columns):
+        ws.write(1, ci, str(cname), f_hdr)
+
+    col_kinds = ["inr" if any(k in str(c).lower() for k in ("amount", "payable", "balance", "value")) else "int" for c in df.columns]
+    start_r = 2
+    for ri, row_t in enumerate(df.itertuples(index=False, name=None), start=start_r):
+        ws.set_row(ri, 21)
+        is_z = (ri % 2 == 1)
+        _ft, _fi, _fr = (f_txt_z, f_int_z, f_inr_z) if is_z else (f_txt, f_int, f_inr)
+        for ci, val in enumerate(row_t):
+            if val is None or (isinstance(val, float) and np.isnan(val)):
+                ws.write(ri, ci, "", _ft)
+            elif isinstance(val, (int, float, np.integer, np.floating)) and not isinstance(val, bool):
+                ws.write_number(ri, ci, float(val), _fr if col_kinds[ci] == "inr" else _fi)
+            else:
+                ws.write(ri, ci, str(val), _ft)
+
+    last_r = start_r + len(df) - 1
+    for ci, cname in enumerate(df.columns):
+        cl = str(cname).lower()
+        max_l = max(len(str(cname)), int(df.iloc[:, ci].fillna("").astype(str).str.len().max() or 8)) + 4
+        ws.set_column(ci, ci, min(max(max_l, 12), 36))
+        if "days pending" in cl:
+            ws.conditional_format(start_r, ci, last_r, ci, {"type": "cell", "criteria": ">", "value": 15, "format": cf_fail})
+            ws.conditional_format(start_r, ci, last_r, ci, {"type": "cell", "criteria": "between", "minimum": 8, "maximum": 15, "format": cf_warn})
+        elif "bucket" in cl or "status" in cl:
+            ws.conditional_format(start_r, ci, last_r, ci, {"type": "text", "criteria": "containing", "value": "Hold", "format": cf_fail})
+            ws.conditional_format(start_r, ci, last_r, ci, {"type": "text", "criteria": "containing", "value": "Draft", "format": cf_fail})
+            ws.conditional_format(start_r, ci, last_r, ci, {"type": "text", "criteria": "containing", "value": "30+", "format": cf_fail})
+            ws.conditional_format(start_r, ci, last_r, ci, {"type": "text", "criteria": "containing", "value": "Pending", "format": cf_warn})
+            ws.conditional_format(start_r, ci, last_r, ci, {"type": "text", "criteria": "containing", "value": "Paid", "format": cf_good})
+
+    ws.autofilter(1, 0, last_r, max(len(df.columns) - 1, 0))
+    ws.freeze_panes(2, 0)
+    ws.set_landscape()
+    ws.fit_to_pages(1, 0)
+    ws.repeat_rows(1)
+
+
+def make_pay_excel(sheets_dict):
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="xlsxwriter") as writer:
+        for sh_name, (df_obj, title_txt) in sheets_dict.items():
+            _write_pay_sheet_2013(writer, df_obj, sh_name, title_txt)
+    return buf.getvalue()
+
+
+def render_pay_excel_box(col_w, label_short, file_name, builder_fn, cache_key, sig, btn_type="secondary"):
+    sk, dk = f"_pxl_sig_{cache_key}", f"_pxl_dat_{cache_key}"
+    if st.session_state.get(sk) == sig and dk in st.session_state:
+        col_w.download_button(
+            f"⬇️ Download {label_short} (.xlsx)",
+            data=st.session_state[dk],
+            file_name=file_name,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary", width="stretch", key=f"pdl_{cache_key}",
+        )
     else:
-        def _t3_sheets():
-            _r_keys = set(zip(rdb_df["RO"], rdb_df["Branch"], rdb_df["Vehicle Model"]))
-            _dw_m = uni_df[uni_df["Mode"] == "Day-wise"]
-            _vset = set(_dw_m.loc[[(r, b, m) in _r_keys for r, b, m in zip(_dw_m["VendorRO"], _dw_m["VendorBranch"], _dw_m["VehicleModel"])], "VehicleNo"].unique())
-            sh = {"Rate_Disparity": (rdb_df, f"Same-Branch Rate Gaps ({filter_title})")}
-            rd = format_raw_daily_logical(dly_f, veh_set=_vset)
-            if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Matched Raw Daily Data — Rate Gap Vehicles ({filter_title})")
-            return sh
-        render_excel_download_box(t3_h2, "Tab 3 Excel", f"Tab3_RateGaps_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t3_sheets, "tab3", filter_sig)
-        st_r = style_table(rdb_df, saving_cols=["Est Monthly Saving (Rs)", "Rate Gap (Rs)"], fmt_map={"Min Rate (Rs)": "₹{:,.0f}", "Max Rate (Rs)": "₹{:,.0f}", "Rate Gap (Rs)": "₹{:,.0f}", "Est Monthly Saving (Rs)": "₹{:,.0f}"})
-        ev_r = st.dataframe(st_r, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
-        if ev_r and ev_r.selection.rows and ev_r.selection.rows[0] < len(rdb_df):
-            row_r = rdb_df.iloc[ev_r.selection.rows[0]]
-            st.info(f"All Vehicles in {row_r['Branch']} | {row_r['Vehicle Model']} ({row_r['Cap (kg)']} kg, {row_r['Contract Type']})")
-            sub_r = uni_df[(uni_df["Mode"] == "Day-wise") & (uni_df["VendorRO"] == row_r["RO"]) & (uni_df["VendorBranch"] == row_r["Branch"]) & (uni_df["VehicleModel"] == row_r["Vehicle Model"]) & (uni_df["Cap"].round(0).astype(int) == row_r["Cap (kg)"]) & (uni_df["ContractType"] == row_r["Contract Type"])].sort_values("Rate", ascending=False).copy()
-            sub_r_cols = [
-                "VehicleNo", "ContractType", "Primary_Type", "Rate", "Vendor",
-                "Status", "Util_Pct", "CPK", "Total_Cost",
-                "VehicleModel", "Cap", "Total_Wt", "Total_Cap", "Units",
-                "VendorRO", "VendorBranch"
-            ]
-            sub_r = sub_r[[c for c in sub_r_cols if c in sub_r.columns]].reset_index(drop=True)
-            render_exec_html_table(disp_uni(sub_r), height=320, util_cols=["Util %"], cpk_cols=["CPK"], status_cols=["Status"])
-            def _t3_dd_sheets():
-                _vset = set(sub_r["VehicleNo"].unique())
-                sh = {"Branch_Vehicles": (disp_uni(sub_r), f"{row_r['Branch']} | {row_r['Vehicle Model']} ({filter_title})")}
-                rd = format_raw_daily_logical(dly_f, veh_set=_vset)
-                if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Raw Daily Data — {row_r['Branch']} {row_r['Vehicle Model']}")
+        if col_w.button(f"📥 Prepare {label_short} + Raw (.xlsx)", key=f"pprep_{cache_key}", type=btn_type, width="stretch"):
+            with st.spinner("Building Excel with Logical Raw Invoices..."):
+                st.session_state[dk] = make_pay_excel(builder_fn())
+                st.session_state[sk] = sig
+            st.rerun()
+
+
+
+
+# ==================================================================
+# MODULE ROUTER (1-CLICK SWITCH: NETWORK UTILIZATION <-> PAYMENT STATUS)
+# ==================================================================
+nav_c1, nav_c2 = st.columns([3.2, 2.8])
+nav_c1.markdown("### Trackon Operations Command Hub")
+active_module = nav_c2.radio(
+    "Select Module:",
+    ["🚚 Network Utilization & CPK", "💳 Payment Status"],
+    horizontal=True,
+    label_visibility="collapsed",
+    key="main_module_switcher",
+)
+st.markdown("---")
+
+
+def render_network_utilization_module():
+    # ------------------------------------------------------------------
+    # SIDEBAR (OPTIONAL NEW ZIP UPLOAD / 30-DAY OVERRIDE)
+    # ------------------------------------------------------------------
+    with st.sidebar:
+        st.header("Data Settings")
+        has_prebuilt = os.path.exists("south_daily.csv.gz") and os.path.exists("south_mcd.csv.gz")
+        opts = ["Pre-Loaded South Data (Instant)", "Upload New Monthly Util.zip"] if has_prebuilt else ["Upload New Monthly Util.zip"]
+        src_mode = st.radio("Data Source:", opts, index=0)
+        div30_input = st.text_input("30-Day Divisor Vehicles (optional):", value="")
+        div30_tuple = tuple(sorted({x.strip().upper() for x in div30_input.split(",") if x.strip()}))
+
+        dly_s, mcd_s = pd.DataFrame(), pd.DataFrame()
+        if src_mode == "Pre-Loaded South Data (Instant)":
+            dly_s, mcd_s = load_prebuilt_south_gz(div30_tuple)
+        else:
+            up_zip = st.file_uploader("Upload Monthly Util.zip", type=["zip"])
+            if up_zip is not None:
+                dly_s, mcd_s = load_from_uploaded_zip(up_zip.getvalue(), div30_tuple)
+
+    dly_s, mcd_s = ensure_south_schema(dly_s, mcd_s)
+
+    if dly_s.empty and mcd_s.empty:
+        st.info("Upload Monthly Util.zip from the left sidebar to load data.")
+        st.stop()
+
+    # ------------------------------------------------------------------
+    # HEADER + FULL SCREEN TOGGLE
+    # ------------------------------------------------------------------
+    h_c1, h_c2 = st.columns([5.2, 1.0])
+    h_c1.title("South Zone Contract Vehicle Review")
+    full_screen = h_c2.toggle("Full-Screen Tables", value=False)
+    tbl_h = 620 if full_screen else 400
+
+    # ------------------------------------------------------------------
+    # TOP CASCADING FILTER BAR (PERIOD, RO, BRANCH, LH WISE, VEHICLE MODEL, SEARCH)
+    # ------------------------------------------------------------------
+    f_c1, f_c2, f_c3, f_c4, f_c5, f_c6, f_c7 = st.columns([1.25, 0.85, 1.2, 0.9, 1.15, 1.1, 1.0])
+    periods = ["Both Months (Combined)"] + sorted(set(dly_s["Period"].dropna().unique()) | set(mcd_s["Period"].dropna().unique()))
+    sel_period = f_c1.selectbox("Period", periods, index=len(periods) - 1)
+    sel_ro = f_c2.selectbox("RO", ["ALL SOUTH"] + SOUTH_ROS, index=0)
+
+    _tmp_b = dly_s if (sel_ro == "ALL SOUTH" or dly_s.empty) else dly_s[dly_s["VendorRO"] == sel_ro]
+    br_opts = ["ALL BRANCHES"] + (sorted(_tmp_b["VendorBranch"].dropna().unique().tolist()) if not _tmp_b.empty else [])
+    sel_branch = f_c3.selectbox("Branch", br_opts, index=0)
+
+    sel_lh = f_c4.selectbox("LH Wise", ["ALL", "National", "Zonal", "Regional", "Feeder"], index=0, help="Feeder includes Feeder, CO-LOADER, OFD, and PickUp")
+
+    # Cascading Route Pair filter from MCD / Route Lookup (includes BWNDLH-CHIH, BLRSH-DELAP, BWNDLH-HYDH, Zonal & Regional routes!)
+    _tmp_rp = mcd_s.copy()
+    if not _tmp_rp.empty:
+        if sel_period != "Both Months (Combined)":
+            _tmp_rp = _tmp_rp[_tmp_rp["Period"] == sel_period]
+        if sel_ro != "ALL SOUTH":
+            _tmp_rp = _tmp_rp[(_tmp_rp["Origin_RO"] == sel_ro) | (_tmp_rp["Dest_RO"] == sel_ro) | (_tmp_rp["VendorRO"] == sel_ro)]
+        if sel_lh != "ALL":
+            _tmp_rp = _tmp_rp[_tmp_rp["LH_Group"] == sel_lh]
+        if sel_branch != "ALL BRANCHES":
+            _bc = sel_branch.split("-")[0].strip()
+            _tmp_rp = _tmp_rp[(_tmp_rp["Origin"] == _bc) | (_tmp_rp["Dest"] == _bc) | (_tmp_rp["VendorBranch"] == sel_branch)]
+    rp_opts = ["ALL ROUTES"] + (sorted(_tmp_rp["Route_Pair"].dropna().unique().tolist()) if not _tmp_rp.empty else [])
+    sel_route_pair = f_c5.selectbox("Route Pair", rp_opts, index=0, help="Trip-wise Route Pairs (e.g. BWNDLH-CHIH, BLRSH-DELAP, BWNDLH-HYDH)")
+
+    _tmp_m = _tmp_b if (sel_branch == "ALL BRANCHES" or _tmp_b.empty) else _tmp_b[_tmp_b["VendorBranch"] == sel_branch]
+    mod_opts = ["ALL MODELS"] + (sorted(_tmp_m["VehicleModel"].dropna().unique().tolist()) if not _tmp_m.empty else [])
+    sel_model = f_c6.selectbox("Vehicle Model", mod_opts, index=0)
+
+    q_search = f_c7.text_input("Search", placeholder="Veh / Vendor / Route").strip().upper()
+
+    # Apply Filters cleanly to BOTH dly_f AND mcd_f (100% empty-safe)
+    dly_f = dly_s.copy()
+    mcd_f = mcd_s.copy()
+    if sel_period != "Both Months (Combined)":
+        if not dly_f.empty: dly_f = dly_f[dly_f["Period"] == sel_period]
+        if not mcd_f.empty: mcd_f = mcd_f[mcd_f["Period"] == sel_period]
+    if sel_ro != "ALL SOUTH":
+        if not dly_f.empty: dly_f = dly_f[dly_f["VendorRO"] == sel_ro]
+        if not mcd_f.empty: mcd_f = mcd_f[(mcd_f["Origin_RO"] == sel_ro) | (mcd_f["Dest_RO"] == sel_ro) | (mcd_f["VendorRO"] == sel_ro)]
+    if sel_branch != "ALL BRANCHES":
+        if not dly_f.empty: dly_f = dly_f[dly_f["VendorBranch"] == sel_branch]
+        br_code = sel_branch.split("-")[0].strip()
+        if not mcd_f.empty: mcd_f = mcd_f[(mcd_f["Origin"] == br_code) | (mcd_f["Dest"] == br_code) | (mcd_f["VendorBranch"] == sel_branch)]
+    if sel_lh != "ALL":
+        if not dly_f.empty: dly_f = dly_f[dly_f["LH_Group"] == sel_lh]
+        if not mcd_f.empty: mcd_f = mcd_f[mcd_f["LH_Group"] == sel_lh]
+    if sel_route_pair != "ALL ROUTES":
+        if not mcd_f.empty: mcd_f = mcd_f[mcd_f["Route_Pair"] == sel_route_pair]
+        kept_rp_v = set(mcd_f["VehicleNo"].unique()) if not mcd_f.empty else set()
+        if not dly_f.empty: dly_f = dly_f[dly_f["VehicleNo"].isin(kept_rp_v)]
+    if sel_model != "ALL MODELS":
+        if not dly_f.empty: dly_f = dly_f[dly_f["VehicleModel"] == sel_model]
+        kept_v = set(dly_f["VehicleNo"].unique()) if not dly_f.empty else set()
+        if not mcd_f.empty: mcd_f = mcd_f[mcd_f["VehicleNo"].isin(kept_v)]
+    if q_search:
+        if not dly_f.empty:
+            dly_f = dly_f[dly_f["VehicleNo"].str.contains(q_search, na=False, regex=False) | dly_f["VendorName"].str.contains(q_search, na=False, regex=False) | dly_f["VendorBranch"].str.contains(q_search, na=False, regex=False)]
+        if not mcd_f.empty:
+            mcd_f = mcd_f[mcd_f["VehicleNo"].str.contains(q_search, na=False, regex=False) | mcd_f["VendorName"].str.contains(q_search, na=False, regex=False) | mcd_f["Final_Route"].str.contains(q_search, na=False, regex=False) | mcd_f["Route_Pair"].str.contains(q_search, na=False, regex=False)]
+
+    # Unified Hybrid Tables (Zero 0-bug for National LH!)
+    uni_df = build_unified_vehicle_table(dly_f, mcd_f)
+    rdb_df = build_rate_disparity_table(uni_df)
+    tw_df = build_tripwise_pair_table(mcd_f)
+    handoff_cols = ["VehicleNo", "VendorRO", "VendorBranch", "VehicleModel", "VehicleCapacity", "TotalWt", "Date", "VendorName", "Primary_Type", "ContractType", "ContractCost", "Period"]
+    handoff_df = dly_f[dly_f["Missing_Contract"]].sort_values("TotalWt", ascending=False)[handoff_cols].reset_index(drop=True) if not dly_f.empty else pd.DataFrame(columns=handoff_cols)
+
+    # Top Executive KPI Strip (100% Unified Hybrid — National LH Included!)
+    k1, k2, k3, k4, k5, k6 = st.columns(6)
+    tot_v = int(uni_df["VehicleNo"].nunique()) if not uni_df.empty else 0
+    tot_ven = int(uni_df["Vendor"].nunique()) if not uni_df.empty else 0
+    crit_v = int(uni_df.loc[uni_df["Util_Pct"] < 35.0, "VehicleNo"].nunique()) if not uni_df.empty else 0
+    low_v = int(uni_df.loc[uni_df["Util_Pct"] < 60.0, "VehicleNo"].nunique()) if not uni_df.empty else 0
+    h_util = (uni_df["Total_Wt"].sum() / uni_df["Total_Cap"].sum() * 100.0) if (not uni_df.empty and uni_df["Total_Cap"].sum() > 0) else 0.0
+    h_cpk = (uni_df["Total_Cost"].sum() / uni_df["Total_Wt"].sum()) if (not uni_df.empty and uni_df["Total_Wt"].sum() > 0) else 0.0
+    sav_tot = int(rdb_df["Est Monthly Saving (Rs)"].sum()) if not rdb_df.empty else 0
+
+    k1.metric("Unique Vehicles", f"{tot_v:,}")
+    k2.metric("Unique Vendors", f"{tot_ven:,}")
+    k3.metric("Critical (<35%) / Low (<60%)", f"{crit_v:,} / {low_v:,}")
+    k4.metric("Overall Util %", f"{h_util:.1f}%")
+    k5.metric("Overall CPK", f"₹{h_cpk:.2f}/kg")
+    k6.metric("Rate Gap Saving", f"₹{sav_tot/1e5:.2f} L/mo")
+
+    filter_title, filter_tag = build_filter_meta(sel_period, sel_ro, sel_branch, sel_lh, sel_route_pair, sel_model, q_search)
+    filter_sig = (sel_period, sel_ro, sel_branch, sel_lh, sel_route_pair, sel_model, q_search)
+
+    # Build Summary Tables once (100% synced with active filters!)
+    if not uni_df.empty:
+        ov_ro = uni_df.groupby("VendorRO").agg(
+            Total_Vehs=("VehicleNo", "nunique"),
+            Critical_35=("Util_Pct", lambda s: int((s < 35.0).sum())),
+            Low_60=("Util_Pct", lambda s: int((s < 60.0).sum())),
+            Watch_60_80=("Util_Pct", lambda s: int(((s >= 60.0) & (s < 80.0)).sum())),
+            Good_80=("Util_Pct", lambda s: int((s >= 80.0).sum())),
+            High_CPK_5=("CPK", lambda s: int((s > 5.0).sum())),
+            Total_Wt=("Total_Wt", "sum"),
+            Total_Cap=("Total_Cap", "sum"),
+            Total_Cost=("Total_Cost", "sum"),
+        ).reset_index()
+        ov_ro["Util_Pct"] = np.where(ov_ro["Total_Cap"] > 0, (ov_ro["Total_Wt"] / ov_ro["Total_Cap"] * 100.0).round(1), 0.0)
+        ov_ro["CPK"] = np.where(ov_ro["Total_Wt"] > 0, (ov_ro["Total_Cost"] / ov_ro["Total_Wt"]).round(2), 0.0)
+        if not rdb_df.empty:
+            rsav = rdb_df.groupby("RO")["Est Monthly Saving (Rs)"].sum().reset_index().rename(columns={"RO": "VendorRO", "Est Monthly Saving (Rs)": "Rate_Gap_Saving"})
+            ov_ro = ov_ro.merge(rsav, on="VendorRO", how="left")
+            ov_ro["Rate_Gap_Saving"] = ov_ro["Rate_Gap_Saving"].fillna(0).astype(int)
+        else:
+            ov_ro["Rate_Gap_Saving"] = 0
+        ov_ro["Total Wt (kg)"] = ov_ro["Total_Wt"].round(0).astype(int)
+        ov_ro["Total Cap (kg)"] = ov_ro["Total_Cap"].round(0).astype(int)
+        ov_ro["Total Cost"] = ov_ro["Total_Cost"].round(0).astype(int)
+        ov_ro = ov_ro.rename(columns={
+            "VendorRO": "RO", "Util_Pct": "Util %", "Critical_35": "Critical (<35%)",
+            "Low_60": "Low (<60%)", "High_CPK_5": "High CPK (>₹5)", "Good_80": "Good (>=80%)",
+            "Total_Vehs": "Total Vehs", "Rate_Gap_Saving": "Rate Gap Saving",
+        })
+        ov_ro = ov_ro[["RO", "Util %", "CPK", "Critical (<35%)", "Low (<60%)", "High CPK (>₹5)", "Rate Gap Saving", "Total Cost", "Total Vehs", "Good (>=80%)", "Total Wt (kg)", "Total Cap (kg)"]].sort_values("Util %").reset_index(drop=True)
+
+        ov_lh = uni_df.groupby("LH_Group").agg(
+            Total_Vehs=("VehicleNo", "nunique"),
+            Critical_35=("Util_Pct", lambda s: int((s < 35.0).sum())),
+            Low_60=("Util_Pct", lambda s: int((s < 60.0).sum())),
+            High_CPK_5=("CPK", lambda s: int((s > 5.0).sum())),
+            Total_Wt=("Total_Wt", "sum"),
+            Total_Cap=("Total_Cap", "sum"),
+            Total_Cost=("Total_Cost", "sum"),
+        ).reset_index()
+        ov_lh["Util %"] = np.where(ov_lh["Total_Cap"] > 0, (ov_lh["Total_Wt"] / ov_lh["Total_Cap"] * 100.0).round(1), 0.0)
+        ov_lh["CPK"] = np.where(ov_lh["Total_Wt"] > 0, (ov_lh["Total_Cost"] / ov_lh["Total_Wt"]).round(2), 0.0)
+        ov_lh["Total Wt (kg)"] = ov_lh["Total_Wt"].round(0).astype(int)
+        ov_lh["Total Cap (kg)"] = ov_lh["Total_Cap"].round(0).astype(int)
+        ov_lh["Total Cost"] = ov_lh["Total_Cost"].round(0).astype(int)
+        ov_lh = ov_lh.rename(columns={
+            "LH_Group": "LH Group", "Critical_35": "Critical (<35%)", "Low_60": "Low (<60%)",
+            "High_CPK_5": "High CPK (>₹5)", "Total_Vehs": "Total Vehs",
+        })
+        ov_lh = ov_lh[["LH Group", "Util %", "CPK", "Critical (<35%)", "Low (<60%)", "High CPK (>₹5)", "Total Cost", "Total Vehs", "Total Wt (kg)", "Total Cap (kg)"]].sort_values("Util %").reset_index(drop=True)
+
+        mod_piv = uni_df.pivot_table(index="VehicleModel", columns="VendorRO", values="VehicleNo", aggfunc="nunique", fill_value=0)
+        ro_cols_present = [c for c in SOUTH_ROS if c in mod_piv.columns]
+        mu = uni_df.groupby("VehicleModel").agg(
+            Cap_Disp=("Cap", lambda s: " / ".join(f"{int(c):,}" for c in sorted({int(round(x)) for x in s.dropna() if x > 0})) or "-"),
+            Total_Vehicles=("VehicleNo", "nunique"),
+            Unique_Vendors=("Vendor", "nunique"),
+            Fail_Vehs=("Util_Pct", lambda s: int((s < 60.0).sum())),
+            W=("Total_Wt", "sum"), C=("Total_Cap", "sum"), Cost=("Total_Cost", "sum"),
+        )
+        mod_piv["Cap (kg)"] = mu["Cap_Disp"]
+        mod_piv["Util %"] = np.where(mu["C"] > 0, (mu["W"] / mu["C"] * 100.0).round(1), 0.0)
+        mod_piv["CPK"] = np.where(mu["W"] > 0, (mu["Cost"] / mu["W"]).round(2), 0.0)
+        mod_piv["Fail Vehs"] = mu["Fail_Vehs"].astype(int)
+        mod_piv["Total Vehs"] = mu["Total_Vehicles"].astype(int)
+        mod_piv["Vendors"] = mu["Unique_Vendors"].astype(int)
+        mod_piv["Total Cost"] = mu["Cost"].round(0).astype(int)
+        mod_piv["Total Wt (kg)"] = mu["W"].round(0).astype(int)
+        mod_piv = mod_piv.reset_index().rename(columns={"VehicleModel": "Vehicle Model"})
+        mod_piv = mod_piv[["Vehicle Model", "Cap (kg)", "Util %", "CPK", "Fail Vehs", "Total Vehs", "Vendors", "Total Cost", "Total Wt (kg)"] + ro_cols_present]
+        mod_piv = mod_piv.sort_values(["Fail Vehs", "Util %"], ascending=[False, True]).reset_index(drop=True)
+    else:
+        ov_ro = pd.DataFrame()
+        ov_lh = pd.DataFrame()
+        mod_piv = pd.DataFrame()
+
+    def _build_full_filtered_sheets():
+        sh = {
+            "0_RO_Health_Summary": (ov_ro, f"RO Health Summary ({filter_title})"),
+            "0B_LH_Summary": (ov_lh, f"LH-Wise Summary ({filter_title})"),
+            "1_Model_Summary": (mod_piv, f"Vehicle Model Summary ({filter_title})"),
+            "2_All_Vehicles": (disp_uni(uni_df), f"All Filtered Vehicles ({filter_title})"),
+            "3_Rate_Gaps": (rdb_df, f"Same-Branch Rate Gaps ({filter_title})"),
+            "4_Tripwise_LH": (tw_df.rename(columns={"Cap_Int": "Cap (kg)", "Carried_Wt": "Carried Wt (kg)", "Total_Cap": "Total Cap (kg)"}), f"Trip-wise Linehaul ({filter_title})"),
+            "5_Missing_Contracts": (handoff_df.rename(columns={"TotalWt": "Total Wt (kg)", "VehicleCapacity": "Cap (kg)"}), f"Missing ERP Contracts ({filter_title})"),
+        }
+        raw_d = format_raw_daily_logical(dly_f)
+        if not raw_d.empty:
+            sh["6_Raw_Daily_Data"] = (raw_d, f"Raw Daily Data — Logical Order ({filter_title})")
+        raw_m = format_raw_mcd_logical(mcd_f)
+        if not raw_m.empty:
+            sh["7_Raw_MCD_Trips"] = (raw_m, f"Raw MCD Trips — Logical Order ({filter_title})")
+        return sh
+
+    # Active Filter Strip + Fast On-Demand Full Filtered Excel (with Logical Raw Data!)
+    af_c1, af_c2 = st.columns([4.1, 1.9])
+    af_c1.caption(f"Active Filter: **{filter_title}**")
+    render_excel_download_box(
+        af_c2, "Full Filtered Excel",
+        f"South_Filtered_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
+        _build_full_filtered_sheets, "full_top", filter_sig, btn_type="primary",
+    )
+
+    tab0, tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
+        "0. Overall Summary",
+        "1. Fleet & Model Counts",
+        "2. Low Util & High CPK",
+        "3. Same-Branch Rate Gaps",
+        "4. Trip-wise Linehaul",
+        "5. Missing ERP Contracts",
+        "6. Hindi Notes & Excel",
+    ])
+
+    # ------------------------------------------------------------------
+    # TAB 0: OVERALL EXECUTIVE DECISION-MAKING SUMMARY
+    # ------------------------------------------------------------------
+    with tab0:
+        if uni_df.empty:
+            st.info("No vehicles match the active filters.")
+        else:
+            t0_h1, t0_h2 = st.columns([4.5, 1.5])
+            t0_h1.subheader("RO-wise Health Matrix (Critical / Low / High CPK / Saving)")
+            def _t0_sheets():
+                sh = {
+                    "RO_Health_Matrix": (ov_ro, f"South RO Health Matrix ({filter_title})"),
+                    "LH_Group_Summary": (ov_lh, f"LH-Wise Summary ({filter_title})"),
+                }
+                rd = format_raw_daily_logical(dly_f)
+                if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Raw Daily Data ({filter_title})")
+                rm = format_raw_mcd_logical(mcd_f)
+                if not rm.empty: sh["Raw_MCD_Trips"] = (rm, f"Raw MCD Trips ({filter_title})")
                 return sh
-            render_excel_download_box(
-                st, f"{row_r['Branch'].split('-')[0].strip()} {row_r['Vehicle Model']} Excel",
-                f"RateGap_{row_r['RO']}_{row_r['Branch'].split('-')[0].strip()}_{datetime.date.today():%d_%b_%Y}.xlsx",
-                _t3_dd_sheets, "tab3_dd", (filter_sig, row_r["RO"], row_r["Branch"], row_r["Vehicle Model"]),
+            render_excel_download_box(t0_h2, "Tab 0 Excel", f"Tab0_Overall_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t0_sheets, "tab0", filter_sig)
+            render_exec_html_table(
+                ov_ro, height=260, util_cols=["Util %"], cpk_cols=["CPK"],
+                fail_cols=["Critical (<35%)", "Low (<60%)", "High CPK (>₹5)"], saving_cols=["Rate Gap Saving"],
             )
 
-# ------------------------------------------------------------------
-# TAB 4: TRIP-WISE LINEHAUL (NATIONAL, ZONAL, FIXED-PER-TRIP REGIONAL)
-# ------------------------------------------------------------------
-with tab4:
-    t4_h1, t4_h2 = st.columns([4.5, 1.5])
-    t4_h1.subheader("Trip-wise Linehaul Performance (Failures First)")
-    if tw_df.empty:
-        st.info("No trip-wise linehaul records in active filter.")
-    else:
-        tw_disp = tw_df.rename(columns={
-            "Route_Pair": "Route Pair", "Util_Pct": "Util %", "Per_Trip_Cost": "Per Trip Cost",
-            "Total_Cost": "Total Cost", "Cap_Int": "Cap (kg)", "Carried_Wt": "Carried Wt (kg)",
-            "Total_Cap": "Total Cap (kg)", "Final_Type": "Segment", "Origin_RO": "Origin RO", "Dest_RO": "Dest RO",
-        })
-        def _t4_sheets():
-            sh = {"Tripwise_Linehaul": (tw_disp, f"Trip-wise Linehaul ({filter_title})")}
-            rm = format_raw_mcd_logical(mcd_f, tripwise_only=True)
-            if not rm.empty: sh["Raw_MCD_Trips"] = (rm, f"Matched Raw MCD Trips ({filter_title})")
+            st.markdown("---")
+            st.subheader("LH-Wise Summary (National / Zonal / Regional / Feeder)")
+            render_exec_html_table(
+                ov_lh, height=260, util_cols=["Util %"], cpk_cols=["CPK"],
+                fail_cols=["Critical (<35%)", "Low (<60%)", "High CPK (>₹5)"],
+            )
+
+            st.markdown("---")
+            st.subheader("Top 5 Immediate Action Vehicles (Critical <35% & Highest Cost)")
+            top5_crit = uni_df[uni_df["Util_Pct"] < 35.0].sort_values("Total_Cost", ascending=False).head(5)[
+                ["VehicleNo", "VendorRO", "VendorBranch", "VehicleModel", "Cap", "Util_Pct", "CPK", "Total_Cost", "Rate", "Vendor", "LH_Group"]
+            ]
+            if not top5_crit.empty:
+                render_exec_html_table(disp_uni(top5_crit), height=280, util_cols=["Util %"], cpk_cols=["CPK"])
+            else:
+                st.success("Zero Critical (<35%) vehicles in active filter!")
+
+    # ------------------------------------------------------------------
+    # TAB 1: FLEET & MODEL COUNTS
+    # ------------------------------------------------------------------
+    with tab1:
+        if uni_df.empty:
+            st.info("No records match the active filters.")
+        else:
+            t1_h1, t1_h2 = st.columns([4.5, 1.5])
+            t1_h1.subheader("Vehicle Model-wise Summary (Click row to see Route Pair / Branch & Vehicles)")
+            def _t1_sheets():
+                sh = {"Model_Summary": (mod_piv, f"Vehicle Model Summary ({filter_title})")}
+                rd = format_raw_daily_logical(dly_f)
+                if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Raw Daily Data ({filter_title})")
+                rm = format_raw_mcd_logical(mcd_f)
+                if not rm.empty: sh["Raw_MCD_Trips"] = (rm, f"Raw MCD Trips ({filter_title})")
+                return sh
+            render_excel_download_box(t1_h2, "Tab 1 Excel", f"Tab1_Model_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t1_sheets, "tab1", filter_sig)
+            st_mod = style_table(mod_piv, util_cols=["Util %"], cpk_cols=["CPK"], fail_cols=["Fail Vehs"])
+            ev_mod = st.dataframe(st_mod, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
+            if ev_mod and ev_mod.selection.rows and ev_mod.selection.rows[0] < len(mod_piv):
+                picked_mod = mod_piv.iloc[ev_mod.selection.rows[0]]["Vehicle Model"]
+                st.info(f"Vehicles under Model: {picked_mod}")
+                sub_mod_raw = uni_df[uni_df["VehicleModel"] == picked_mod].reset_index(drop=True)
+                sub_mod = disp_uni(sub_mod_raw)
+                render_exec_html_table(sub_mod, height=360, util_cols=["Util %"], cpk_cols=["CPK"], status_cols=["Status"])
+                def _t1_dd_sheets():
+                    _vset = set(sub_mod_raw["VehicleNo"].unique())
+                    sh = {"Model_Vehicles": (sub_mod, f"{picked_mod} ({filter_title})")}
+                    rd = format_raw_daily_logical(dly_f, veh_set=_vset)
+                    if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Raw Daily Data — {picked_mod} ({filter_title})")
+                    rm = format_raw_mcd_logical(mcd_f, veh_set=_vset)
+                    if not rm.empty: sh["Raw_MCD_Trips"] = (rm, f"Raw MCD Trips — {picked_mod} ({filter_title})")
+                    return sh
+                render_excel_download_box(
+                    st, f"{picked_mod} Excel",
+                    f"Model_{re.sub(r'[^A-Za-z0-9]+', '_', picked_mod).strip('_')[:20]}_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
+                    _t1_dd_sheets, "tab1_dd", (filter_sig, picked_mod),
+                )
+
+    # ------------------------------------------------------------------
+    # TAB 2: LOW UTIL & HIGH CPK (ZERO KEYERROR + INCLUDES NATIONAL/ZONAL!)
+    # ------------------------------------------------------------------
+    with tab2:
+        f1, f2, f3 = st.columns([2.0, 1.8, 1.5])
+        status_pick = f1.selectbox("Filter by Status:", ["ALL", "CRITICAL (<35%)", "LOW (<60%)", "WATCH (60-80%)", "GOOD (>=80%)"])
+        cpk_only = f2.checkbox("Show only High CPK (> ₹5/kg)", value=False)
+
+        vd_show = uni_df.copy()
+        if not vd_show.empty:
+            if status_pick != "ALL" and "Status" in vd_show.columns:
+                vd_show = vd_show[vd_show["Status"] == status_pick]
+            if cpk_only and "CPK" in vd_show.columns:
+                vd_show = vd_show[vd_show["CPK"] > 5.0]
+
+        t2_extra = f" | Status: {status_pick}" if status_pick != "ALL" else ""
+        t2_extra += " | CPK > Rs.5" if cpk_only else ""
+        t2_tag = filter_tag + (f"_{status_pick.split()[0]}" if status_pick != "ALL" else "") + ("_HighCPK" if cpk_only else "")
+        def _t2_sheets():
+            _vset = set(vd_show["VehicleNo"].unique()) if not vd_show.empty else set()
+            sh = {"Vehicles_Util_CPK": (disp_uni(vd_show), f"Vehicle Utilization & CPK ({filter_title}{t2_extra})")}
+            rd = format_raw_daily_logical(dly_f, veh_set=_vset)
+            if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Matched Raw Daily Data ({filter_title}{t2_extra})")
+            rm = format_raw_mcd_logical(mcd_f, veh_set=_vset)
+            if not rm.empty: sh["Raw_MCD_Trips"] = (rm, f"Matched Raw MCD Trips ({filter_title}{t2_extra})")
             return sh
-        render_excel_download_box(t4_h2, "Tab 4 Excel", f"Tab4_Linehaul_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t4_sheets, "tab4", filter_sig)
-        st_tw = style_table(tw_disp, util_cols=["Util %"], cpk_cols=["CPK"], status_cols=["Status"])
-        ev_tw = st.dataframe(st_tw, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
-        if ev_tw and ev_tw.selection.rows and ev_tw.selection.rows[0] < len(tw_df):
-            r_tw = tw_df.iloc[ev_tw.selection.rows[0]]
-            st.info(f"Raw MCD Trips — {r_tw['Direction']} ({int(r_tw['Cap_Int'])} kg)")
-            sub_tw_m = mcd_f[(mcd_f["Direction"] == r_tw["Direction"]) & (mcd_f["Cap"].round(0).astype(int) == r_tw["Cap_Int"]) & (mcd_f["Final_Type"] == r_tw["Final_Type"])]
-            render_exec_html_table(format_raw_mcd_logical(sub_tw_m), height=340, util_cols=["Util %"], cpk_cols=["CPK (₹/kg)"])
+        render_excel_download_box(f3, "Tab 2 Excel", f"Tab2_Vehicles_{t2_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t2_sheets, "tab2", (filter_sig, status_pick, cpk_only))
+        if vd_show.empty:
+            st.info("No vehicles match this Status / CPK filter.")
+        else:
+            st_vd = style_table(disp_uni(vd_show), util_cols=["Util %"], cpk_cols=["CPK"], status_cols=["Status"])
+            ev_vd = st.dataframe(st_vd, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
+            if ev_vd and ev_vd.selection.rows and ev_vd.selection.rows[0] < len(vd_show):
+                row_v = vd_show.iloc[ev_vd.selection.rows[0]]
+                picked_v = row_v["VehicleNo"]
+                st.info(f"Raw History — {picked_v} ({row_v['Mode']})")
+                if row_v["Mode"] == "Trip-wise":
+                    raw_v = format_raw_mcd_logical(mcd_f, veh_set={picked_v})
+                    render_exec_html_table(raw_v, height=340, util_cols=["Util %"], cpk_cols=["CPK (₹/kg)"])
+                else:
+                    raw_v = format_raw_daily_logical(dly_f, veh_set={picked_v})
+                    render_exec_html_table(raw_v, height=340, util_cols=["Util %"], cpk_cols=["CPK (₹/kg)"])
 
-# ------------------------------------------------------------------
-# TAB 5: MISSING ERP CONTRACTS
-# ------------------------------------------------------------------
-with tab5:
-    t5_h1, t5_h2 = st.columns([4.5, 1.5])
-    t5_h1.subheader("Missing / Blank ERP Contracts (Excluded from Main Averages)")
-    if handoff_df.empty:
-        st.success("Zero missing ERP contracts in active filter!")
-    else:
-        h_disp = handoff_df.rename(columns={
-            "VehicleNo": "Vehicle No", "VendorRO": "RO", "VendorBranch": "Branch",
-            "VehicleModel": "Vehicle Model", "VehicleCapacity": "Cap (kg)", "TotalWt": "Total Wt (kg)",
-            "VendorName": "Vendor", "Primary_Type": "Primary Type", "ContractType": "Contract Type", "ContractCost": "ERP Rate",
+    # ------------------------------------------------------------------
+    # TAB 3: SAME-BRANCH RATE GAPS
+    # ------------------------------------------------------------------
+    with tab3:
+        t3_h1, t3_h2 = st.columns([4.5, 1.5])
+        t3_h1.subheader("Same-Branch Rate Gaps (Highest Monthly Saving First)")
+        if rdb_df.empty:
+            st.success("No same-branch rate differences found in active filter.")
+        else:
+            def _t3_sheets():
+                _r_keys = set(zip(rdb_df["RO"], rdb_df["Branch"], rdb_df["Vehicle Model"]))
+                _dw_m = uni_df[uni_df["Mode"] == "Day-wise"]
+                _vset = set(_dw_m.loc[[(r, b, m) in _r_keys for r, b, m in zip(_dw_m["VendorRO"], _dw_m["VendorBranch"], _dw_m["VehicleModel"])], "VehicleNo"].unique())
+                sh = {"Rate_Disparity": (rdb_df, f"Same-Branch Rate Gaps ({filter_title})")}
+                rd = format_raw_daily_logical(dly_f, veh_set=_vset)
+                if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Matched Raw Daily Data — Rate Gap Vehicles ({filter_title})")
+                return sh
+            render_excel_download_box(t3_h2, "Tab 3 Excel", f"Tab3_RateGaps_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t3_sheets, "tab3", filter_sig)
+            st_r = style_table(rdb_df, saving_cols=["Est Monthly Saving (Rs)", "Rate Gap (Rs)"], fmt_map={"Min Rate (Rs)": "₹{:,.0f}", "Max Rate (Rs)": "₹{:,.0f}", "Rate Gap (Rs)": "₹{:,.0f}", "Est Monthly Saving (Rs)": "₹{:,.0f}"})
+            ev_r = st.dataframe(st_r, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
+            if ev_r and ev_r.selection.rows and ev_r.selection.rows[0] < len(rdb_df):
+                row_r = rdb_df.iloc[ev_r.selection.rows[0]]
+                st.info(f"All Vehicles in {row_r['Branch']} | {row_r['Vehicle Model']} ({row_r['Cap (kg)']} kg, {row_r['Contract Type']})")
+                sub_r = uni_df[(uni_df["Mode"] == "Day-wise") & (uni_df["VendorRO"] == row_r["RO"]) & (uni_df["VendorBranch"] == row_r["Branch"]) & (uni_df["VehicleModel"] == row_r["Vehicle Model"]) & (uni_df["Cap"].round(0).astype(int) == row_r["Cap (kg)"]) & (uni_df["ContractType"] == row_r["Contract Type"])].sort_values("Rate", ascending=False).copy()
+                sub_r_cols = [
+                    "VehicleNo", "ContractType", "Primary_Type", "Rate", "Vendor",
+                    "Status", "Util_Pct", "CPK", "Total_Cost",
+                    "VehicleModel", "Cap", "Total_Wt", "Total_Cap", "Units",
+                    "VendorRO", "VendorBranch"
+                ]
+                sub_r = sub_r[[c for c in sub_r_cols if c in sub_r.columns]].reset_index(drop=True)
+                render_exec_html_table(disp_uni(sub_r), height=320, util_cols=["Util %"], cpk_cols=["CPK"], status_cols=["Status"])
+                def _t3_dd_sheets():
+                    _vset = set(sub_r["VehicleNo"].unique())
+                    sh = {"Branch_Vehicles": (disp_uni(sub_r), f"{row_r['Branch']} | {row_r['Vehicle Model']} ({filter_title})")}
+                    rd = format_raw_daily_logical(dly_f, veh_set=_vset)
+                    if not rd.empty: sh["Raw_Daily_Data"] = (rd, f"Raw Daily Data — {row_r['Branch']} {row_r['Vehicle Model']}")
+                    return sh
+                render_excel_download_box(
+                    st, f"{row_r['Branch'].split('-')[0].strip()} {row_r['Vehicle Model']} Excel",
+                    f"RateGap_{row_r['RO']}_{row_r['Branch'].split('-')[0].strip()}_{datetime.date.today():%d_%b_%Y}.xlsx",
+                    _t3_dd_sheets, "tab3_dd", (filter_sig, row_r["RO"], row_r["Branch"], row_r["Vehicle Model"]),
+                )
+
+    # ------------------------------------------------------------------
+    # TAB 4: TRIP-WISE LINEHAUL (NATIONAL, ZONAL, FIXED-PER-TRIP REGIONAL)
+    # ------------------------------------------------------------------
+    with tab4:
+        t4_h1, t4_h2 = st.columns([4.5, 1.5])
+        t4_h1.subheader("Trip-wise Linehaul Performance (Failures First)")
+        if tw_df.empty:
+            st.info("No trip-wise linehaul records in active filter.")
+        else:
+            tw_disp = tw_df.rename(columns={
+                "Route_Pair": "Route Pair", "Util_Pct": "Util %", "Per_Trip_Cost": "Per Trip Cost",
+                "Total_Cost": "Total Cost", "Cap_Int": "Cap (kg)", "Carried_Wt": "Carried Wt (kg)",
+                "Total_Cap": "Total Cap (kg)", "Final_Type": "Segment", "Origin_RO": "Origin RO", "Dest_RO": "Dest RO",
+            })
+            def _t4_sheets():
+                sh = {"Tripwise_Linehaul": (tw_disp, f"Trip-wise Linehaul ({filter_title})")}
+                rm = format_raw_mcd_logical(mcd_f, tripwise_only=True)
+                if not rm.empty: sh["Raw_MCD_Trips"] = (rm, f"Matched Raw MCD Trips ({filter_title})")
+                return sh
+            render_excel_download_box(t4_h2, "Tab 4 Excel", f"Tab4_Linehaul_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t4_sheets, "tab4", filter_sig)
+            st_tw = style_table(tw_disp, util_cols=["Util %"], cpk_cols=["CPK"], status_cols=["Status"])
+            ev_tw = st.dataframe(st_tw, width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
+            if ev_tw and ev_tw.selection.rows and ev_tw.selection.rows[0] < len(tw_df):
+                r_tw = tw_df.iloc[ev_tw.selection.rows[0]]
+                st.info(f"Raw MCD Trips — {r_tw['Direction']} ({int(r_tw['Cap_Int'])} kg)")
+                sub_tw_m = mcd_f[(mcd_f["Direction"] == r_tw["Direction"]) & (mcd_f["Cap"].round(0).astype(int) == r_tw["Cap_Int"]) & (mcd_f["Final_Type"] == r_tw["Final_Type"])]
+                render_exec_html_table(format_raw_mcd_logical(sub_tw_m), height=340, util_cols=["Util %"], cpk_cols=["CPK (₹/kg)"])
+
+    # ------------------------------------------------------------------
+    # TAB 5: MISSING ERP CONTRACTS
+    # ------------------------------------------------------------------
+    with tab5:
+        t5_h1, t5_h2 = st.columns([4.5, 1.5])
+        t5_h1.subheader("Missing / Blank ERP Contracts (Excluded from Main Averages)")
+        if handoff_df.empty:
+            st.success("Zero missing ERP contracts in active filter!")
+        else:
+            h_disp = handoff_df.rename(columns={
+                "VehicleNo": "Vehicle No", "VendorRO": "RO", "VendorBranch": "Branch",
+                "VehicleModel": "Vehicle Model", "VehicleCapacity": "Cap (kg)", "TotalWt": "Total Wt (kg)",
+                "VendorName": "Vendor", "Primary_Type": "Primary Type", "ContractType": "Contract Type", "ContractCost": "ERP Rate",
+            })
+            t5_h2.download_button("⬇️ Download Tab 5 Excel (.xlsx)", data=make_single_module_excel({"Missing_Contracts": (h_disp, f"Missing ERP Contracts ({filter_title})")}), file_name=f"Tab5_Missing_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
+            st.warning(f"{handoff_df['VehicleNo'].nunique()} vehicle(s) across {len(handoff_df)} day(s) have blank ContractType, Capacity, or Rate in ERP.")
+            render_exec_html_table(h_disp, height=tbl_h)
+
+    # ------------------------------------------------------------------
+    # TAB 6: HINDI SPOKEN CALL NOTES & FULL EXCEL
+    # ------------------------------------------------------------------
+    with tab6:
+        st.subheader("5 PM Call Notes (Hindi — Padh Kar Bolne Ke Liye) & Full Excel")
+        hindi_notes = generate_hindi_call_notes(uni_df, rdb_df, handoff_df, filter_title)
+        st.text_area("Hindi Spoken Call Notes:", value=hindi_notes, height=380)
+        c_dl1, c_dl2 = st.columns(2)
+        c_dl1.download_button(
+            "Download Hindi Call Notes (.txt)",
+            data=hindi_notes.encode("utf-8"),
+            file_name=f"Hindi_Notes_{filter_tag}_{datetime.date.today():%d_%b_%Y}.txt",
+            mime="text/plain", width="stretch",
+        )
+        render_excel_download_box(
+            c_dl2, "Full Filtered Excel",
+            f"South_Filtered_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
+            _build_full_filtered_sheets, "full_tab6", filter_sig, btn_type="primary",
+        )
+
+
+def render_payment_status_module():
+    # ------------------------------------------------------------------
+    # SIDEBAR: DATA SOURCE (PRE-LOADED INSTANT OR UPLOAD NEW ZIP/XLSX)
+    # ------------------------------------------------------------------
+    with st.sidebar:
+        st.header("Payment Data Source")
+        has_prebuilt = os.path.exists("payment_data.csv.gz")
+        opts = ["Pre-Loaded Payment Data (Instant)", "Upload New Payment File (.zip / .xlsx)"] if has_prebuilt else ["Upload New Payment File (.zip / .xlsx)"]
+        src_mode = st.radio("Load From:", opts, index=0)
+
+        df_pay_all, raw_tot_cnt, excl_cnt = pd.DataFrame(), 0, 0
+        if src_mode == "Pre-Loaded Payment Data (Instant)":
+            df_pay_all, raw_tot_cnt, excl_cnt = load_prebuilt_payment()
+        else:
+            up_file = st.file_uploader("Upload Payment file.zip or all_data.xlsx", type=["zip", "xlsx", "csv", "gz"])
+            if up_file is not None:
+                df_pay_all, raw_tot_cnt, excl_cnt = load_uploaded_payment(up_file.getvalue(), up_file.name)
+
+    if df_pay_all.empty:
+        st.info("Upload Payment file.zip or all_data.xlsx from the left sidebar to begin.")
+        st.stop()
+
+    # ------------------------------------------------------------------
+    # HEADER + RECONCILIATION + FULL SCREEN TOGGLE
+    # ------------------------------------------------------------------
+    hc1, hc2 = st.columns([5.2, 1.0])
+    hc1.title("Pending Payments Tracker")
+    full_screen = hc2.toggle("Full-Screen Tables", value=False, key="pay_fs_toggle")
+    tbl_h = 620 if full_screen else 420
+
+    st.caption(
+        f"File Reconciliation: Total Rows in File: **{raw_tot_cnt:,}** · "
+        f"Excluded (Cancelled / Declined / Failed): **{excl_cnt:,}** · "
+        f"Active Bills Loaded: **{len(df_pay_all):,}**"
+    )
+
+    # ------------------------------------------------------------------
+    # TOP CASCADING FILTER BAR
+    # ------------------------------------------------------------------
+    fc1, fc2, fc3, fc4, fc5, fc6 = st.columns([0.9, 0.95, 1.15, 1.15, 1.35, 1.1])
+    zone_opts = ["ALL ZONES"] + sorted([z for z in df_pay_all["Zone"].unique() if z])
+    sel_zone = fc1.selectbox("Zone", zone_opts, index=0, key="pay_sel_zone")
+
+    _tmp_r = df_pay_all if sel_zone == "ALL ZONES" else df_pay_all[df_pay_all["Zone"] == sel_zone]
+    ro_opts = ["ALL ROs"] + sorted([r for r in _tmp_r["RO Name"].unique() if r])
+    sel_ro = fc2.selectbox("RO", ro_opts, index=0, key="pay_sel_ro")
+
+    month_opts = ["ALL MONTHS"] + _sort_months_desc([m for m in _tmp_r["Invoice Month"].unique() if m and m != "Unknown"])
+    sel_month = fc3.selectbox("Invoice Month", month_opts, index=0, key="pay_sel_month")
+
+    sel_bkt = fc4.selectbox("Payment Bucket", ["ALL BUCKETS"] + BUCKET_LABELS, index=0, key="pay_sel_bkt")
+
+    cat_opts = ["ALL CATEGORIES"] + sorted([c for c in _tmp_r["Category"].unique() if c])
+    sel_cat = fc5.selectbox("Category", cat_opts, index=0, key="pay_sel_cat")
+
+    q_search = fc6.text_input("Search", placeholder="Bill / Vendor / Veh / Uploader", key="pay_q_search").strip().upper()
+
+    # Apply Filters
+    df_f = df_pay_all.copy()
+    if sel_zone != "ALL ZONES":
+        df_f = df_f[df_f["Zone"] == sel_zone]
+    if sel_ro != "ALL ROs":
+        df_f = df_f[df_f["RO Name"] == sel_ro]
+    if sel_month != "ALL MONTHS":
+        df_f = df_f[df_f["Invoice Month"] == sel_month]
+    if sel_bkt != "ALL BUCKETS":
+        df_f = df_f[df_f["Payment Group"] == sel_bkt]
+    if sel_cat != "ALL CATEGORIES":
+        df_f = df_f[df_f["Category"] == sel_cat]
+    if q_search:
+        m_q = (
+            df_f["Invoice Id"].str.upper().str.contains(q_search, na=False, regex=False)
+            | df_f["Bill No."].str.upper().str.contains(q_search, na=False, regex=False)
+            | df_f["Vendor Name"].str.upper().str.contains(q_search, na=False, regex=False)
+            | df_f["Bill Uploader"].str.upper().str.contains(q_search, na=False, regex=False)
+            | df_f["Pending With"].str.upper().str.contains(q_search, na=False, regex=False)
+            | df_f["vehicle_no"].str.upper().str.contains(q_search, na=False, regex=False)
+        )
+        df_f = df_f[m_q]
+
+    if df_f.empty:
+        st.warning("No active payment records match the selected filters.")
+        st.stop()
+
+    # Active filter metadata
+    f_parts = [sel_zone, sel_ro, sel_month]
+    if sel_bkt != "ALL BUCKETS": f_parts.append(sel_bkt)
+    if sel_cat != "ALL CATEGORIES": f_parts.append(sel_cat[:24])
+    if q_search: f_parts.append(f"Q:{q_search}")
+    filter_title = " | ".join(f_parts)
+    filter_tag = re.sub(r"[^A-Za-z0-9]+", "_", "_".join(f_parts[:4])).strip("_")[:35]
+    filter_sig = (sel_zone, sel_ro, sel_month, sel_bkt, sel_cat, q_search)
+
+    # ------------------------------------------------------------------
+    # TOP 5-BUCKET EXECUTIVE KPI STRIP
+    # ------------------------------------------------------------------
+    tot_bills = len(df_f)
+    bkt_cnts = df_f["Payment Group"].value_counts().to_dict()
+    bkt_amts = df_f.groupby("Payment Group")["Amount"].sum().to_dict()
+    stuck_df = df_f[df_f["Payment Group"].isin(STUCK_BUCKETS)].copy()
+
+    k1, k2, k3, k4, k5, k6 = st.columns(6)
+    k1.metric("Active Bills", f"{tot_bills:,}", delta=f"₹{df_f['Amount'].sum()/1e7:.2f} Cr", delta_color="off")
+    k2.metric("Payment Pending / Paid", f"{bkt_cnts.get('Payment Pending / Paid', 0):,}", delta=f"{(bkt_cnts.get('Payment Pending / Paid', 0)/tot_bills*100):.1f}%", delta_color="off")
+    k3.metric("Draft (Red)", f"{bkt_cnts.get('Draft', 0):,}", delta=f"₹{bkt_amts.get('Draft', 0)/1e5:.1f} L", delta_color="off")
+    k4.metric("Cost Control Pending", f"{bkt_cnts.get('Cost Control Pending', 0):,}", delta=f"₹{bkt_amts.get('Cost Control Pending', 0)/1e5:.1f} L", delta_color="off")
+    k5.metric("Finance Pending", f"{bkt_cnts.get('Finance Pending', 0):,}", delta=f"₹{bkt_amts.get('Finance Pending', 0)/1e5:.1f} L", delta_color="off")
+    k6.metric("Finance Hold (Red)", f"{bkt_cnts.get('Finance Hold', 0):,}", delta=f"₹{bkt_amts.get('Finance Hold', 0)/1e5:.1f} L", delta_color="off")
+
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "1. Payment Summary",
+        f"2. Stuck Bills & Aging ({len(stuck_df):,})",
+        f"3. Detailed Invoices ({tot_bills:,})",
+        "4. Hindi Call Notes & Full Excel",
+    ])
+
+    # ------------------------------------------------------------------
+    # TAB 1: PAYMENT PERFORMANCE SUMMARY (CLICK ROW -> RAW INVOICES)
+    # ------------------------------------------------------------------
+    with tab1:
+        t1_c1, t1_c2 = st.columns([3.8, 1.8])
+        grp_mode = t1_c1.radio("Group Summary By:", ["RO-wise", "Vendor-wise", "Uploader-wise", "Month-wise", "Category-wise"], horizontal=True, key="pay_grp_radio")
+        grp_map = {"RO-wise": ("RO Name", "RO"), "Vendor-wise": ("Vendor Name", "Vendor"), "Uploader-wise": ("Bill Uploader", "Bill Uploader"), "Month-wise": ("Invoice Month", "Invoice Month"), "Category-wise": ("Category", "Category")}
+        g_col, g_lbl = grp_map[grp_mode]
+
+        g_clean = df_f[g_col].fillna("Unassigned").astype(str).str.strip().replace("", "Unassigned")
+        piv = pd.crosstab(g_clean, df_f["Payment Group"]).reindex(columns=BUCKET_LABELS, fill_value=0)
+        tot_s = piv.sum(axis=1).astype(int)
+        amt_s = df_f.groupby(g_clean)["Amount"].sum().reindex(piv.index).fillna(0).astype(int)
+        stuck_s = piv[STUCK_BUCKETS].sum(axis=1).astype(int)
+
+        pay_sum = pd.DataFrame({
+            g_lbl: piv.index.astype(str),
+            "Stuck Bills": stuck_s.values,
+            "Total Bills": tot_s.values,
+            "Total Amount (₹)": amt_s.values,
         })
-        t5_h2.download_button("⬇️ Download Tab 5 Excel (.xlsx)", data=make_single_module_excel({"Missing_Contracts": (h_disp, f"Missing ERP Contracts ({filter_title})")}), file_name=f"Tab5_Missing_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch")
-        st.warning(f"{handoff_df['VehicleNo'].nunique()} vehicle(s) across {len(handoff_df)} day(s) have blank ContractType, Capacity, or Rate in ERP.")
-        render_exec_html_table(h_disp, height=tbl_h)
+        for b in BUCKET_LABELS:
+            pay_sum[b] = [_fmt_pct_cnt(c, t) for c, t in zip(piv[b].values, tot_s.values)]
 
-# ------------------------------------------------------------------
-# TAB 6: HINDI SPOKEN CALL NOTES & FULL EXCEL
-# ------------------------------------------------------------------
-with tab6:
-    st.subheader("5 PM Call Notes (Hindi — Padh Kar Bolne Ke Liye) & Full Excel")
-    hindi_notes = generate_hindi_call_notes(uni_df, rdb_df, handoff_df, filter_title)
-    st.text_area("Hindi Spoken Call Notes:", value=hindi_notes, height=380)
-    c_dl1, c_dl2 = st.columns(2)
-    c_dl1.download_button(
-        "Download Hindi Call Notes (.txt)",
-        data=hindi_notes.encode("utf-8"),
-        file_name=f"Hindi_Notes_{filter_tag}_{datetime.date.today():%d_%b_%Y}.txt",
-        mime="text/plain", width="stretch",
-    )
-    render_excel_download_box(
-        c_dl2, "Full Filtered Excel",
-        f"South_Filtered_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
-        _build_full_filtered_sheets, "full_tab6", filter_sig, btn_type="primary",
-    )
+        if grp_mode == "Month-wise":
+            m_ord = {m: i for i, m in enumerate(_sort_months_desc(pay_sum[g_lbl].tolist()))}
+            pay_sum = pay_sum.assign(_o=pay_sum[g_lbl].map(m_ord).fillna(999)).sort_values("_o").drop(columns=["_o"]).reset_index(drop=True)
+        else:
+            pay_sum = pay_sum.sort_values(["Stuck Bills", "Total Bills"], ascending=[False, False]).reset_index(drop=True)
+
+        def _t1_xl():
+            return {
+                f"{grp_mode}_Summary": (pay_sum, f"Payment {grp_mode} Summary ({filter_title})"),
+                "Raw_Invoices": (format_detailed_invoices_logical(df_f.sort_values(["Days Pending", "Amount"], ascending=[False, False])), f"Matched Invoices ({filter_title})"),
+            }
+        render_pay_excel_box(t1_c2, "Tab 1 Excel", f"Payment_{grp_mode}_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t1_xl, "pay_t1", (filter_sig, grp_mode))
+
+        ev_sum = st.dataframe(style_pay_df(pay_sum), width="stretch", hide_index=True, height=tbl_h, on_select="rerun", selection_mode="single-row")
+        if ev_sum and ev_sum.selection.rows and ev_sum.selection.rows[0] < len(pay_sum):
+            picked_g = pay_sum.iloc[ev_sum.selection.rows[0]][g_lbl]
+            st.info(f"Invoices for **{picked_g}** (sorted by highest Days Pending)")
+            sub_g = df_f[g_clean == picked_g].sort_values(["Days Pending", "Amount"], ascending=[False, False])
+            sub_disp = format_detailed_invoices_logical(sub_g.head(300))
+            render_pay_html_table(sub_disp, height=360, status_cols=["Payment Bucket", "Aging Bucket"], days_cols=["Days Pending"])
+            render_pay_excel_box(
+                st, f"{picked_g[:20]} Invoices Excel",
+                f"Invoices_{re.sub(r'[^A-Za-z0-9]+', '_', picked_g).strip('_')[:20]}_{datetime.date.today():%d_%b_%Y}.xlsx",
+                lambda: {"Invoices": (format_detailed_invoices_logical(sub_g), f"Invoices — {picked_g} ({filter_title})")},
+                "pay_t1_dd", (filter_sig, grp_mode, picked_g),
+            )
+
+    # ------------------------------------------------------------------
+    # TAB 2: STUCK BILLS & AGING ESCALATION
+    # ------------------------------------------------------------------
+    with tab2:
+        if stuck_df.empty:
+            st.success("Zero stuck bills in active filter!")
+        else:
+            t2_c1, t2_c2 = st.columns([4.0, 1.8])
+            t2_c1.subheader(f"Stuck Bills Aging Matrix ({len(stuck_df):,} Bills | ₹{stuck_df['Amount'].sum()/1e7:.2f} Cr)")
+            age_cols = ["30+ Days (Critical)", "16-30 Days", "8-15 Days", "0-7 Days"]
+            age_piv = pd.crosstab(stuck_df["Payment Group"], stuck_df["Aging Bucket"]).reindex(index=STUCK_BUCKETS, columns=age_cols, fill_value=0)
+            age_amt = stuck_df.groupby("Payment Group")["Amount"].sum().reindex(STUCK_BUCKETS).fillna(0).astype(int)
+            age_tbl = pd.DataFrame({
+                "Payment Bucket": age_piv.index,
+                "Total Stuck Bills": age_piv.sum(axis=1).values,
+                "Stuck Amount (₹)": age_amt.values,
+                "30+ Days (Critical)": age_piv["30+ Days (Critical)"].values,
+                "16-30 Days": age_piv["16-30 Days"].values,
+                "8-15 Days": age_piv["8-15 Days"].values,
+                "0-7 Days": age_piv["0-7 Days"].values,
+            })
+            def _t2_xl():
+                return {
+                    "Stuck_Aging_Matrix": (age_tbl, f"Stuck Bills Aging Matrix ({filter_title})"),
+                    "Stuck_Raw_Invoices": (format_detailed_invoices_logical(stuck_df.sort_values(["Days Pending", "Amount"], ascending=[False, False])), f"Stuck Bills Detailed ({filter_title})"),
+                }
+            render_pay_excel_box(t2_c2, "Stuck Bills Excel", f"Stuck_Bills_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _t2_xl, "pay_t2", filter_sig)
+            render_pay_html_table(age_tbl, height=240, status_cols=["Payment Bucket"])
+
+            st.markdown("---")
+            st.subheader("Top Stuck Bills (Oldest & Highest Amount First)")
+            stuck_disp = format_detailed_invoices_logical(stuck_df.sort_values(["Days Pending", "Amount"], ascending=[False, False]).head(300))
+            render_pay_html_table(stuck_disp, height=tbl_h, status_cols=["Payment Bucket", "Aging Bucket"], days_cols=["Days Pending"])
+
+    # ------------------------------------------------------------------
+    # TAB 3: DETAILED INVOICES
+    # ------------------------------------------------------------------
+    with tab3:
+        t3_c1, t3_c2 = st.columns([4.0, 1.8])
+        t3_c1.subheader(f"Detailed Invoice Explorer (Showing Top 400 of {tot_bills:,} Bills)")
+        det_sorted = df_f.sort_values(["Days Pending", "Amount"], ascending=[False, False])
+        render_pay_excel_box(
+            t3_c2, "All Invoices Excel",
+            f"Detailed_Invoices_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx",
+            lambda: {"Detailed_Invoices": (format_detailed_invoices_logical(det_sorted), f"Detailed Invoices ({filter_title})")},
+            "pay_t3", filter_sig,
+        )
+        render_pay_html_table(format_detailed_invoices_logical(det_sorted.head(400)), height=tbl_h, status_cols=["Payment Bucket", "Aging Bucket"], days_cols=["Days Pending"])
+
+    # ------------------------------------------------------------------
+    # TAB 4: HINDI SPOKEN CALL NOTES & FULL EXCEL
+    # ------------------------------------------------------------------
+    with tab4:
+        st.subheader("Hindi Call Notes & Full Payment Excel Pack")
+        c30 = int((stuck_df["Days Pending"] > 30).sum()) if not stuck_df.empty else 0
+        lines = [
+            "========================================================================",
+            "   PENDING PAYMENTS REVIEW — HINDI CALL NOTES (PADH KAR BOLNE KE LIYE)",
+            f"   Scope: {filter_title}",
+            "========================================================================",
+            "",
+            "1) FILE RECONCILIATION & OVERALL STATUS:",
+            f"   'Sir, total {tot_bills:,} active bills (Rs.{df_f['Amount'].sum()/1e7:.2f} Cr) hain active filter mein.'",
+            f"   'Inmein se {bkt_cnts.get('Payment Pending / Paid', 0):,} bills ({bkt_cnts.get('Payment Pending / Paid', 0)/tot_bills*100:.1f}%) Payment Pending / Paid stage par hain.'",
+            f"   'Total {len(stuck_df):,} bills (Rs.{stuck_df['Amount'].sum()/1e7:.2f} Cr) alag-alag stages par stuck hain — jinmein {c30:,} bills 30 din se zyada purane hain.'",
+            "",
+            "2) BUCKET-WISE STUCK BREAKDOWN:",
+            f"   -> Draft                : {bkt_cnts.get('Draft', 0):,} bills (Rs.{bkt_amts.get('Draft', 0)/1e5:.1f} Lakh)",
+            f"   -> Cost Control Pending : {bkt_cnts.get('Cost Control Pending', 0):,} bills (Rs.{bkt_amts.get('Cost Control Pending', 0)/1e5:.1f} Lakh)",
+            f"   -> Finance Pending      : {bkt_cnts.get('Finance Pending', 0):,} bills (Rs.{bkt_amts.get('Finance Pending', 0)/1e5:.1f} Lakh)",
+            f"   -> Finance Hold         : {bkt_cnts.get('Finance Hold', 0):,} bills (Rs.{bkt_amts.get('Finance Hold', 0)/1e5:.1f} Lakh)",
+        ]
+        notes_txt = "\n".join(lines)
+        st.text_area("Hindi Call Notes:", value=notes_txt, height=340)
+        d1, d2 = st.columns(2)
+        d1.download_button(
+            "Download Hindi Call Notes (.txt)",
+            data=notes_txt.encode("utf-8"),
+            file_name=f"Payment_Hindi_Notes_{filter_tag}_{datetime.date.today():%d_%b_%Y}.txt",
+            mime="text/plain", width="stretch",
+        )
+        def _full_pay_xl():
+            return {
+                "1_Summary": (pay_sum, f"Payment {grp_mode} Summary ({filter_title})"),
+                "2_Stuck_Aging": (age_tbl if not stuck_df.empty else pd.DataFrame(), f"Stuck Bills Aging ({filter_title})"),
+                "3_Detailed_Invoices": (format_detailed_invoices_logical(det_sorted), f"All Filtered Invoices ({filter_title})"),
+            }
+        render_pay_excel_box(d2, "Full Payment Excel", f"Payment_Full_Report_{filter_tag}_{datetime.date.today():%d_%b_%Y}.xlsx", _full_pay_xl, "pay_full", (filter_sig, grp_mode), btn_type="primary")
+
+
+if active_module == "🚚 Network Utilization & CPK":
+    render_network_utilization_module()
+else:
+    render_payment_status_module()
