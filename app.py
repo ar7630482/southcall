@@ -220,7 +220,7 @@ def add_grand_total_row(df, overrides=None, skip_cols=None):
         if pd.api.types.is_numeric_dtype(df[col]) and not pd.api.types.is_bool_dtype(df[col]):
             cl = str(col).lower()
             s_num = pd.to_numeric(df[col], errors="coerce").dropna()
-            if ("util" in cl and "status" not in cl) or ("cpk" in cl) or ("per trip cost" in cl):
+            if ("util" in cl and "status" not in cl) or (cl == "cpk" or cl.startswith("cpk ")) or ("per trip cost" in cl):
                 gt[col] = 0.0
             elif "avg " in cl or "days pending" in cl:
                 gt[col] = round(float(s_num.mean()), 1) if not s_num.empty else 0.0
@@ -914,7 +914,7 @@ def process_south_datasets(dly_list, det_list, rl_list, div30_vehicles=None):
 
 
 
-CACHE_SCHEMA_VER = "v12_dir_sort_persist"
+CACHE_SCHEMA_VER = "v13_admin_fast"
 
 
 def ensure_south_schema(dly_s, mcd_s):
@@ -987,7 +987,7 @@ def load_prebuilt_south_gz(div30_tuple, _v=CACHE_SCHEMA_VER):
             np.where(ct_d == "FIXED PER DAY", dly_s["ContractCost"].round(2), dly_s["TotalCost"].round(2)),
         )
         dly_s["Day_CPK"] = np.where(dly_s["TotalWt"] > 0, (dly_s["Calc_Cost"] / dly_s["TotalWt"]).round(2), 0.0)
-    return dly_s, mcd_s
+    return ensure_south_schema(dly_s, mcd_s)
 
 
 @st.cache_data(show_spinner="Reading Uploaded ZIP File...")
@@ -1008,7 +1008,8 @@ def load_from_uploaded_zip(zip_bytes, div30_tuple, _v=CACHE_SCHEMA_VER):
             folder_lbl = os.path.basename(os.path.dirname(rf)) or f"Period {idx+1}"
             lbl = "P1: 16 Oct - 16 Nov" if "oct" in folder_lbl.lower() else ("P2: 17 Nov - 17 Dec" if "nov" in folder_lbl.lower() else folder_lbl)
             rl_list.append(pd.read_excel(io.BytesIO(z.read(rf))).assign(Period=lbl))
-    return process_south_datasets(dly_list, det_list, rl_list, list(div30_tuple))
+    d_out, m_out = process_south_datasets(dly_list, det_list, rl_list, list(div30_tuple))
+    return ensure_south_schema(d_out, m_out)
 
 
 # ------------------------------------------------------------------
@@ -1741,6 +1742,41 @@ def render_pay_excel_box(col_w, label_short, file_name, builder_fn, cache_key, s
 
 
 
+
+# ==================================================================
+# ADMIN-ONLY UPLOAD GATE (VIEWERS CANNOT UPLOAD — FAST VIEWER MODE)
+# ==================================================================
+def _get_admin_pin():
+    try:
+        return str(st.secrets.get("ADMIN_PIN", "trackon2026")).strip()
+    except Exception:
+        return "trackon2026"
+
+
+def render_admin_sidebar_gate():
+    """Keep viewers in clean read-only mode; only admin with PIN sees upload controls."""
+    if "_is_admin" not in st.session_state:
+        st.session_state["_is_admin"] = False
+    with st.sidebar:
+        if st.session_state["_is_admin"]:
+            st.success("🔓 Admin Mode Active")
+            if st.button("🔒 Lock Admin Mode", key="admin_lock_btn", width="stretch"):
+                st.session_state["_is_admin"] = False
+                st.rerun()
+            st.markdown("---")
+        else:
+            st.caption("👁️ **Viewer Mode** — All filters, drill-downs & Excel downloads are enabled.")
+            with st.expander("🔐 Admin Upload Access", expanded=False):
+                pin_in = st.text_input("Admin PIN", type="password", placeholder="Enter PIN", key="admin_pin_in")
+                if st.button("Unlock Upload", key="admin_unlock_btn", width="stretch"):
+                    if pin_in.strip() == _get_admin_pin():
+                        st.session_state["_is_admin"] = True
+                        st.rerun()
+                    else:
+                        st.error("Invalid PIN")
+    return bool(st.session_state["_is_admin"])
+
+
 # ==================================================================
 # MODULE ROUTER (1-CLICK SWITCH: NETWORK UTILIZATION <-> PAYMENT STATUS)
 # ==================================================================
@@ -1771,39 +1807,46 @@ active_module = st.session_state["active_module"]
 
 def render_network_utilization_module():
     # ------------------------------------------------------------------
-    # SIDEBAR (OPTIONAL NEW ZIP UPLOAD / 30-DAY OVERRIDE)
+    # DATA LOADER (INSTANT PRE-LOADED FOR VIEWERS; UPLOAD ONLY FOR ADMIN)
     # ------------------------------------------------------------------
-    with st.sidebar:
-        st.header("Network Util Settings")
-        has_prebuilt = os.path.exists("south_daily.csv.gz") and os.path.exists("south_mcd.csv.gz")
-        opts = ["Pre-Loaded South Data (Instant)", "Upload New Monthly Util.zip"] if has_prebuilt else ["Upload New Monthly Util.zip"]
-        src_mode = st.radio("Data Source:", opts, index=0, key="nu_src_mode")
-        div30_input = st.text_input("30-Day Divisor Vehicles (optional):", value="", key="nu_div30")
-        div30_tuple = tuple(sorted({x.strip().upper() for x in div30_input.split(",") if x.strip()}))
+    is_admin = render_admin_sidebar_gate()
+    has_prebuilt = os.path.exists("south_daily.csv.gz") and os.path.exists("south_mcd.csv.gz")
+    div30_tuple = ()
+    dly_s, mcd_s = pd.DataFrame(), pd.DataFrame()
 
-        dly_s, mcd_s = pd.DataFrame(), pd.DataFrame()
-        if src_mode == "Pre-Loaded South Data (Instant)":
+    if is_admin:
+        with st.sidebar:
+            st.header("Network Util (Admin)")
+            opts = ["Pre-Loaded South Data (Instant)", "Upload New Monthly Util.zip"] if has_prebuilt else ["Upload New Monthly Util.zip"]
+            src_mode = st.radio("Data Source:", opts, index=0, key="nu_src_mode")
+            div30_input = st.text_input("30-Day Divisor Vehicles (optional):", value="", key="nu_div30")
+            div30_tuple = tuple(sorted({x.strip().upper() for x in div30_input.split(",") if x.strip()}))
+            if src_mode == "Pre-Loaded South Data (Instant)":
+                dly_s, mcd_s = load_prebuilt_south_gz(div30_tuple)
+            else:
+                up_zip_sb = st.file_uploader("Upload Monthly Util.zip", type=["zip"], key="nu_zip_sb")
+                if up_zip_sb is not None:
+                    st.session_state["_nu_zip_bytes"] = up_zip_sb.getvalue()
+                if "_nu_zip_bytes" in st.session_state:
+                    dly_s, mcd_s = load_from_uploaded_zip(st.session_state["_nu_zip_bytes"], div30_tuple)
+                    if st.button("🗑️ Remove Uploaded ZIP", key="nu_rm_zip", width="stretch"):
+                        st.session_state.pop("_nu_zip_bytes", None)
+                        st.rerun()
+    else:
+        if has_prebuilt:
             dly_s, mcd_s = load_prebuilt_south_gz(div30_tuple)
-        else:
-            up_zip_sb = st.file_uploader("Upload Monthly Util.zip", type=["zip"], key="nu_zip_sb")
-            if up_zip_sb is not None:
-                st.session_state["_nu_zip_bytes"] = up_zip_sb.getvalue()
-            if "_nu_zip_bytes" in st.session_state:
-                dly_s, mcd_s = load_from_uploaded_zip(st.session_state["_nu_zip_bytes"], div30_tuple)
-                if st.button("🗑️ Remove Uploaded ZIP", key="nu_rm_zip", width="stretch"):
-                    st.session_state.pop("_nu_zip_bytes", None)
-                    st.rerun()
 
     if dly_s.empty and mcd_s.empty:
-        st.subheader("Upload Network Utilization Data (Monthly Util.zip)")
-        up_zip_main = st.file_uploader("Drop Monthly Util.zip here to load South Zone Network Utilization:", type=["zip"], key="nu_zip_main")
-        if up_zip_main is not None:
-            st.session_state["_nu_zip_bytes"] = up_zip_main.getvalue()
-            st.rerun()
-        st.caption("Tip: Upload south_daily.csv.gz & south_mcd.csv.gz to your GitHub repo once for 1-second auto-load.")
+        if is_admin:
+            st.subheader("Upload Network Utilization Data (Monthly Util.zip)")
+            up_zip_main = st.file_uploader("Drop Monthly Util.zip here to load South Zone Network Utilization:", type=["zip"], key="nu_zip_main")
+            if up_zip_main is not None:
+                st.session_state["_nu_zip_bytes"] = up_zip_main.getvalue()
+                st.rerun()
+            st.caption("Tip: Push south_daily.csv.gz & south_mcd.csv.gz to GitHub repo for 1-second auto-load for all viewers.")
+        else:
+            st.info("Network Utilization data is currently being refreshed by Admin. Please check back shortly.")
         st.stop()
-
-    dly_s, mcd_s = ensure_south_schema(dly_s, mcd_s)
 
     # ------------------------------------------------------------------
     # HEADER + RESET FILTERS + FULL SCREEN TOGGLE
@@ -2346,37 +2389,45 @@ def render_network_utilization_module():
 
 def render_payment_status_module():
     # ------------------------------------------------------------------
-    # SIDEBAR: DATA SOURCE (PRE-LOADED INSTANT OR UPLOAD NEW ZIP/XLSX)
+    # DATA LOADER (INSTANT PRE-LOADED FOR VIEWERS; UPLOAD ONLY FOR ADMIN)
     # ------------------------------------------------------------------
-    with st.sidebar:
-        st.header("Payment Data Source")
-        has_prebuilt = os.path.exists("payment_data.csv.gz")
-        opts = ["Pre-Loaded Payment Data (Instant)", "Upload New Payment File (.zip / .xlsx)"] if has_prebuilt else ["Upload New Payment File (.zip / .xlsx)"]
-        src_mode = st.radio("Load From:", opts, index=0, key="pay_src_mode")
+    is_admin = render_admin_sidebar_gate()
+    has_prebuilt = os.path.exists("payment_data.csv.gz")
+    df_pay_all, raw_tot_cnt, excl_cnt = pd.DataFrame(), 0, 0
 
-        df_pay_all, raw_tot_cnt, excl_cnt = pd.DataFrame(), 0, 0
-        if src_mode == "Pre-Loaded Payment Data (Instant)":
+    if is_admin:
+        with st.sidebar:
+            st.header("Payment Data (Admin)")
+            opts = ["Pre-Loaded Payment Data (Instant)", "Upload New Payment File (.zip / .xlsx)"] if has_prebuilt else ["Upload New Payment File (.zip / .xlsx)"]
+            src_mode = st.radio("Load From:", opts, index=0, key="pay_src_mode")
+            if src_mode == "Pre-Loaded Payment Data (Instant)":
+                df_pay_all, raw_tot_cnt, excl_cnt = load_prebuilt_payment()
+            else:
+                up_file_sb = st.file_uploader("Upload Payment file.zip or all_data.xlsx", type=["zip", "xlsx", "csv", "gz"], key="pay_up_sb")
+                if up_file_sb is not None:
+                    st.session_state["_pay_file_bytes"] = up_file_sb.getvalue()
+                    st.session_state["_pay_file_name"] = up_file_sb.name
+                if "_pay_file_bytes" in st.session_state:
+                    df_pay_all, raw_tot_cnt, excl_cnt = load_uploaded_payment(st.session_state["_pay_file_bytes"], st.session_state["_pay_file_name"])
+                    if st.button("🗑️ Remove Uploaded File", key="pay_rm_file", width="stretch"):
+                        st.session_state.pop("_pay_file_bytes", None)
+                        st.session_state.pop("_pay_file_name", None)
+                        st.rerun()
+    else:
+        if has_prebuilt:
             df_pay_all, raw_tot_cnt, excl_cnt = load_prebuilt_payment()
-        else:
-            up_file_sb = st.file_uploader("Upload Payment file.zip or all_data.xlsx", type=["zip", "xlsx", "csv", "gz"], key="pay_up_sb")
-            if up_file_sb is not None:
-                st.session_state["_pay_file_bytes"] = up_file_sb.getvalue()
-                st.session_state["_pay_file_name"] = up_file_sb.name
-            if "_pay_file_bytes" in st.session_state:
-                df_pay_all, raw_tot_cnt, excl_cnt = load_uploaded_payment(st.session_state["_pay_file_bytes"], st.session_state["_pay_file_name"])
-                if st.button("🗑️ Remove Uploaded File", key="pay_rm_file", width="stretch"):
-                    st.session_state.pop("_pay_file_bytes", None)
-                    st.session_state.pop("_pay_file_name", None)
-                    st.rerun()
 
     if df_pay_all.empty:
-        st.subheader("Upload Payment Data (Payment file.zip or all_data.xlsx)")
-        up_file_main = st.file_uploader("Drop Payment file.zip or all_data.xlsx here to load Pending Payments Tracker:", type=["zip", "xlsx", "csv", "gz"], key="pay_up_main")
-        if up_file_main is not None:
-            st.session_state["_pay_file_bytes"] = up_file_main.getvalue()
-            st.session_state["_pay_file_name"] = up_file_main.name
-            st.rerun()
-        st.caption("Tip: Upload payment_data.csv.gz to your GitHub repo once for 1-second auto-load.")
+        if is_admin:
+            st.subheader("Upload Payment Data (Payment file.zip or all_data.xlsx)")
+            up_file_main = st.file_uploader("Drop Payment file.zip or all_data.xlsx here to load Pending Payments Tracker:", type=["zip", "xlsx", "csv", "gz"], key="pay_up_main")
+            if up_file_main is not None:
+                st.session_state["_pay_file_bytes"] = up_file_main.getvalue()
+                st.session_state["_pay_file_name"] = up_file_main.name
+                st.rerun()
+            st.caption("Tip: Push payment_data.csv.gz to GitHub repo for 1-second auto-load for all viewers.")
+        else:
+            st.info("Payment Status data is currently being refreshed by Admin. Please check back shortly.")
         st.stop()
 
     # ------------------------------------------------------------------
